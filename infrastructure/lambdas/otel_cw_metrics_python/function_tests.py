@@ -5,7 +5,7 @@ import re
 import time
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
@@ -13,7 +13,18 @@ from opentelemetry.proto.common.v1 import common_pb2
 from opentelemetry.proto.metrics.v1 import metrics_pb2
 from opentelemetry.proto.resource.v1 import resource_pb2
 
-os.environ.setdefault("OTLP_AUTH_TOKEN", "test-default-token")
+os.environ.setdefault("OTLP_AUTH_TOKEN_SECRET_ID_MAP", '{"default":"test-secret"}')
+
+
+def _fake_secretsmanager_client() -> MagicMock:
+    return MagicMock(
+        get_secret_value=lambda SecretId: {"SecretString": "test-default-token"}
+    )
+
+
+# The module resolves tokens from Secrets Manager at import time.
+with patch("boto3.client", return_value=_fake_secretsmanager_client()):
+    import otel_cw_metrics_python.function  # noqa: F401
 
 
 def encode_varint(value: int) -> bytes:
@@ -182,7 +193,8 @@ def test_handler_with_synthetic_metrics(synthetic_record):
         mock_send.assert_called_once()
 
         call_args = mock_send.call_args[0][0]
-        assert isinstance(call_args, bytes)
+        assert isinstance(call_args, metrics_service_pb2.ExportMetricsServiceRequest)
+        assert len(call_args.resource_metrics) == 1
 
 
 def test_handler_send_failure(synthetic_record):
@@ -202,6 +214,259 @@ def test_handler_send_failure(synthetic_record):
 
         assert len(result["records"]) == 1
         assert result["records"][0]["result"] == "ProcessingFailed"
+
+
+def make_record(record_id: str, account_id: str, messages: int = 1) -> dict[str, str]:
+    """Build a Firehose record whose messages carry the given cloud.account.id."""
+    from otel_cw_metrics_python.function import parse_metrics_requests
+
+    data = b""
+    for _ in range(messages):
+        message = create_synthetic_metrics()
+        request = parse_metrics_requests(message)[0]
+        for attr in request.resource_metrics[0].resource.attributes:
+            if attr.key == "cloud.account.id":
+                attr.value.string_value = account_id
+        serialized = cast(bytes, request.SerializeToString())
+        data += encode_varint(len(serialized)) + serialized
+    return {"recordId": record_id, "data": base64.b64encode(data).decode("utf-8")}
+
+
+def resource_account_ids(
+    request: metrics_service_pb2.ExportMetricsServiceRequest,
+) -> list[str]:
+    return [
+        next(
+            a.value.string_value
+            for a in rm.resource.attributes
+            if a.key == "cloud.account.id"
+        )
+        for rm in request.resource_metrics
+    ]
+
+
+def test_handler_batches_records_into_one_export():
+    """Resources from different Firehose records share a single export."""
+    from otel_cw_metrics_python.function import handler
+
+    event = {
+        "records": [
+            make_record("r1", "111", messages=2),
+            make_record("r2", "222"),
+            make_record("r3", "333"),
+        ]
+    }
+    with patch("otel_cw_metrics_python.function.send_to_otlp") as mock_send:
+        mock_send.return_value = True
+        result = handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == ["Dropped"] * 3
+    mock_send.assert_called_once()
+    assert resource_account_ids(mock_send.call_args.args[0]) == [
+        "111",
+        "111",
+        "222",
+        "333",
+    ]
+
+
+def test_handler_failed_batch_marks_all_contributors():
+    from otel_cw_metrics_python.function import handler
+
+    event = {"records": [make_record("r1", "111"), make_record("r2", "222")]}
+    with patch("otel_cw_metrics_python.function.send_to_otlp", return_value=False):
+        result = handler(event, None)
+    assert [r["result"] for r in result["records"]] == ["ProcessingFailed"] * 2
+
+
+def test_handler_batches_per_token_and_tracks_token_failures(monkeypatch):
+    import otel_cw_metrics_python.function as function
+
+    monkeypatch.setattr(
+        function, "AUTH_TOKEN_MAP", {"default": "default-token", "pid": "pid-token"}
+    )
+    monkeypatch.setattr(
+        function,
+        "ATTRIBUTE_AUTH_TOKEN_MAPPINGS",
+        [
+            function.AttributeAuthTokenMapping(
+                attr_key="cloud.account.id",
+                value_pattern=re.compile(r"^999$"),
+                token_name="pid",
+            )
+        ],
+    )
+    event = {
+        "records": [
+            make_record("r1", "111"),
+            make_record("r2", "222"),
+            make_record("r3", "999"),
+        ]
+    }
+    with patch(
+        "otel_cw_metrics_python.function.send_to_otlp",
+        side_effect=lambda request, timeout, token: token != "pid-token",
+    ) as send:
+        result = function.handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == [
+        "Dropped",
+        "Dropped",
+        "ProcessingFailed",
+    ]
+    assert send.call_count == 2
+    by_token = {call.args[2]: call.args[0] for call in send.call_args_list}
+    assert resource_account_ids(by_token["default-token"]) == ["111", "222"]
+    assert resource_account_ids(by_token["pid-token"]) == ["999"]
+
+
+def test_handler_splits_batches_at_max_bytes(monkeypatch):
+    """Batches are flushed before exceeding OTLP_MAX_BATCH_BYTES; a failed
+    batch only fails the records that contributed to it."""
+    import otel_cw_metrics_python.function as function
+
+    single = function.parse_metrics_requests(
+        base64.b64decode(make_record("x", "111")["data"])
+    )[0]
+    function.transform_request(single)
+    monkeypatch.setattr(function, "OTLP_MAX_BATCH_BYTES", single.ByteSize() * 2)
+
+    event = {
+        "records": [
+            make_record("r1", "111"),
+            make_record("r2", "222"),
+            make_record("r3", "333"),
+        ]
+    }
+    with patch(
+        "otel_cw_metrics_python.function.send_to_otlp", side_effect=[True, False]
+    ) as send:
+        result = function.handler(event, None)
+
+    assert send.call_count == 2
+    assert [resource_account_ids(c.args[0]) for c in send.call_args_list] == [
+        ["111", "222"],
+        ["333"],
+    ]
+    assert all(
+        c.args[0].ByteSize() <= single.ByteSize() * 2 for c in send.call_args_list
+    )
+    assert [r["result"] for r in result["records"]] == [
+        "Dropped",
+        "Dropped",
+        "ProcessingFailed",
+    ]
+
+
+def test_handler_oversized_resource_fails_without_sending(monkeypatch):
+    import otel_cw_metrics_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_MAX_BATCH_BYTES", 1)
+    with patch("otel_cw_metrics_python.function.send_to_otlp") as send:
+        result = function.handler({"records": [make_record("r1", "111")]}, None)
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    send.assert_not_called()
+
+
+def test_handler_invalid_record_does_not_affect_batch():
+    from otel_cw_metrics_python.function import handler
+
+    bad = {"recordId": "bad", "data": base64.b64encode(b"\xff").decode("utf-8")}
+    event = {"records": [make_record("r1", "111"), bad, make_record("r3", "333")]}
+    with patch("otel_cw_metrics_python.function.send_to_otlp") as send:
+        send.return_value = True
+        result = handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == [
+        "Dropped",
+        "ProcessingFailed",
+        "Dropped",
+    ]
+    send.assert_called_once()
+    assert resource_account_ids(send.call_args.args[0]) == ["111", "333"]
+
+
+def test_handler_fails_batch_when_deadline_reached_before_flush():
+    """Records accepted before the deadline fail if there is no time left to send."""
+    from otel_cw_metrics_python.function import handler
+
+    remaining = iter([80_000, 1000, 1000])
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: next(remaining))
+    with (
+        patch("otel_cw_metrics_python.function.send_to_otlp") as send,
+        patch("otel_cw_metrics_python.function.emit_forwarder_metrics"),
+    ):
+        result = handler({"records": [make_record("r1", "111")]}, context)
+
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    send.assert_not_called()
+
+
+def test_send_to_otlp_requires_endpoint(monkeypatch):
+    import otel_cw_metrics_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", "")
+    request = metrics_service_pb2.ExportMetricsServiceRequest()
+    assert function.send_to_otlp(request) is False
+
+
+def test_send_to_otlp_uses_default_token_when_none_given(monkeypatch):
+    import otel_cw_metrics_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", "grpcs://collector.example.com:4317")
+    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {"default": "default-token"})
+    captured: list[str] = []
+    monkeypatch.setattr(
+        function, "_export_grpc", lambda request, timeout, token: captured.append(token)
+    )
+    assert function.send_to_otlp(metrics_service_pb2.ExportMetricsServiceRequest())
+    assert captured == ["default-token"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param("grpc", id="grpc-error"),
+        pytest.param(RuntimeError("boom"), id="unexpected-error"),
+    ],
+)
+def test_send_to_otlp_returns_false_on_export_error(monkeypatch, error):
+    import grpc
+
+    import otel_cw_metrics_python.function as function
+
+    class FakeRpcError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNAVAILABLE
+
+        def details(self):
+            return "unavailable"
+
+    def fail(request, timeout, token):
+        raise FakeRpcError() if error == "grpc" else error
+
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", "grpcs://collector.example.com:4317")
+    monkeypatch.setattr(function, "_export_grpc", fail)
+    request = metrics_service_pb2.ExportMetricsServiceRequest()
+    assert function.send_to_otlp(request, 1.0, "token") is False
+
+
+@pytest.mark.parametrize("value", [1, 127, 128, 16383, 16384, 4194304])
+def test_varint_size_matches_encoding(value):
+    from otel_cw_metrics_python.function import _varint_size
+
+    assert _varint_size(value) == len(encode_varint(value))
+
+
+def test_resource_metrics_size_matches_request_size():
+    from otel_cw_metrics_python.function import (
+        _resource_metrics_size,
+        parse_metrics_requests,
+    )
+
+    request = parse_metrics_requests(create_synthetic_metrics(num_datapoints=50))[0]
+    rm = request.resource_metrics[0]
+    assert _resource_metrics_size(rm) == request.ByteSize()
 
 
 @pytest.mark.parametrize(
@@ -256,7 +521,8 @@ def test_default_format_is_prom(monkeypatch):
     import otel_cw_metrics_python.function as function
 
     monkeypatch.delenv("METRIC_FORMAT", raising=False)
-    reloaded = importlib.reload(function)
+    with patch("boto3.client", return_value=_fake_secretsmanager_client()):
+        reloaded = importlib.reload(function)
 
     assert reloaded.METRIC_FORMAT == "prom"
 
@@ -352,126 +618,79 @@ def test_add_deployment_environment_name_disabled_when_unset(
         assert "deployment.environment.name" not in keys
 
 
-def test_parse_auth_token_map_from_single_token():
-    """OTLP_AUTH_TOKEN is mapped to the default named token."""
+def test_parse_auth_token_map_requires_configuration():
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP is required at startup."""
     from otel_cw_metrics_python.function import _parse_auth_token_map
 
-    assert _parse_auth_token_map("sekret", "") == {"default": "sekret"}
+    with pytest.raises(ValueError, match="Set OTLP_AUTH_TOKEN_SECRET_ID_MAP"):
+        _parse_auth_token_map("")
 
 
-def test_parse_auth_token_map_from_map():
-    """OTLP_AUTH_TOKEN_MAP supports named tokens when a default exists."""
+def test_parse_auth_token_map_from_secret_ids():
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP values are fetched from Secrets Manager."""
     from otel_cw_metrics_python.function import _parse_auth_token_map
 
-    assert _parse_auth_token_map(
-        "", '{"default":"default-token","prod":"prod-token"}'
-    ) == {
-        "default": "default-token",
-        "prod": "prod-token",
+    client = MagicMock()
+    client.get_secret_value.side_effect = lambda SecretId: {
+        "SecretString": f" value-of-{SecretId} "
+    }
+    with patch("boto3.client", return_value=client) as make_client:
+        result = _parse_auth_token_map(
+            '{"default":" secret-a ","pid":"arn:aws:secretsmanager:x:1:secret:b"}'
+        )
+
+    make_client.assert_called_once_with("secretsmanager")
+    assert result == {
+        "default": "value-of-secret-a",
+        "pid": "value-of-arn:aws:secretsmanager:x:1:secret:b",
     }
 
 
-def test_parse_auth_token_map_mutually_exclusive_raises():
-    """OTLP_AUTH_TOKEN and OTLP_AUTH_TOKEN_MAP cannot be set together."""
+def test_parse_auth_token_map_drops_empty_tokens():
+    """Secrets with blank values are ignored."""
     from otel_cw_metrics_python.function import _parse_auth_token_map
 
-    with pytest.raises(
-        ValueError, match="Set either OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP, not both"
+    client = MagicMock()
+    client.get_secret_value.side_effect = lambda SecretId: {
+        "SecretString": "   " if SecretId == "blank" else "tok"
+    }
+    with patch("boto3.client", return_value=client):
+        result = _parse_auth_token_map('{"default":"a","pid":"blank"}')
+
+    assert result == {"default": "tok"}
+
+
+def test_parse_auth_token_map_secret_ids_requires_default():
+    """Fetched tokens still need a non-empty default."""
+    from otel_cw_metrics_python.function import _parse_auth_token_map
+
+    client = MagicMock()
+    client.get_secret_value.return_value = {"SecretString": "tok"}
+    with (
+        patch("boto3.client", return_value=client),
+        pytest.raises(ValueError, match="must include a 'default' secret"),
     ):
-        _parse_auth_token_map("sekret", '{"default":"another"}')
+        _parse_auth_token_map('{"pid":"secret-a"}')
 
 
-def test_parse_auth_token_map_requires_configuration():
-    """A default auth token config is required at startup."""
+@pytest.mark.parametrize("env", ["[]", '{"default":1}'])
+def test_parse_auth_token_map_secret_ids_invalid_shape_raises(env):
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP must be a JSON object of strings."""
     from otel_cw_metrics_python.function import _parse_auth_token_map
 
-    with pytest.raises(ValueError, match="Set OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP"):
-        _parse_auth_token_map("", "")
-
-
-def test_parse_auth_token_map_requires_default_when_mapped():
-    """OTLP_AUTH_TOKEN_MAP must include a non-empty default token."""
-    from otel_cw_metrics_python.function import _parse_auth_token_map
-
-    with pytest.raises(
-        ValueError,
-        match="OTLP_AUTH_TOKEN_MAP must include a non-empty 'default' token",
+    with (
+        patch("boto3.client", return_value=MagicMock()),
+        pytest.raises(ValueError, match="OTLP_AUTH_TOKEN_SECRET_ID_MAP must"),
     ):
-        _parse_auth_token_map("", '{"prod":"prod-token"}')
+        _parse_auth_token_map(env)
 
 
 def test_parse_auth_token_map_non_json_raises():
-    """OTLP_AUTH_TOKEN_MAP must be valid JSON."""
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP must be valid JSON."""
     from otel_cw_metrics_python.function import _parse_auth_token_map
 
     with pytest.raises(json.JSONDecodeError):
-        _parse_auth_token_map("", "{not-json}")
-
-
-def test_secret_auth_token_is_cached(monkeypatch):
-    import otel_cw_metrics_python.function as function
-
-    class SecretsManager:
-        calls = 0
-
-        def get_secret_value(self, SecretId):
-            self.calls += 1
-            return {"SecretString": "runtime-token"}
-
-    client = SecretsManager()
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", client)
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    assert function._default_auth_token() == "runtime-token"
-    assert function._default_auth_token() == "runtime-token"
-    assert client.calls == 1
-
-
-@pytest.mark.parametrize("secret_response", [{}, {"SecretString": None}, {"SecretString": "  "}])
-def test_secret_auth_token_rejects_missing_or_empty_value(monkeypatch, secret_response):
-    import otel_cw_metrics_python.function as function
-
-    class SecretsManager:
-        def get_secret_value(self, SecretId):
-            return secret_response
-
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", SecretsManager())
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    with pytest.raises(ValueError, match="no non-empty SecretString"):
-        function._default_auth_token()
-
-
-def test_secret_auth_token_propagates_secrets_manager_error(monkeypatch):
-    import otel_cw_metrics_python.function as function
-
-    class SecretsManager:
-        def get_secret_value(self, SecretId):
-            raise RuntimeError("Secrets Manager unavailable")
-
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", SecretsManager())
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    with pytest.raises(RuntimeError, match="Secrets Manager unavailable"):
-        function._default_auth_token()
+        _parse_auth_token_map("{not-json}")
 
 
 def test_parse_attribute_auth_token_mappings_empty():
@@ -686,13 +905,10 @@ def test_split_request_by_auth_token(monkeypatch):
     assert "default-token" in batches
 
 
-def test_send_to_otlp_uses_attribute_selected_auth_token(monkeypatch, synthetic_record):
-    """send_to_otlp resolves auth tokens from request resource attributes."""
+def test_handler_uses_attribute_selected_auth_token(monkeypatch, synthetic_record):
+    """The handler resolves auth tokens from request resource attributes."""
     import otel_cw_metrics_python.function as function
-    from otel_cw_metrics_python.function import (
-        AttributeAuthTokenMapping,
-        send_to_otlp,
-    )
+    from otel_cw_metrics_python.function import AttributeAuthTokenMapping, handler
 
     monkeypatch.setattr(function, "OTLP_ENDPOINT", "grpcs://collector.example.com:4317")
     monkeypatch.setattr(
@@ -720,8 +936,10 @@ def test_send_to_otlp_uses_attribute_selected_auth_token(monkeypatch, synthetic_
         captured.append(auth_token)
 
     monkeypatch.setattr(function, "_export_grpc", fake_export)
+    monkeypatch.setattr(function, "emit_forwarder_metrics", lambda *a, **kw: None)
 
-    assert send_to_otlp(base64.b64decode(synthetic_record)) is True
+    result = handler({"records": [{"recordId": "r1", "data": synthetic_record}]}, None)
+    assert result["records"][0]["result"] == "Dropped"
     assert captured == ["pid"]
 
 
@@ -1127,7 +1345,7 @@ def test_http_protobuf_export(monkeypatch, synthetic_record):
     from unittest.mock import MagicMock
 
     import otel_cw_metrics_python.function as function
-    from otel_cw_metrics_python.function import send_to_otlp
+    from otel_cw_metrics_python.function import parse_metrics_requests, send_to_otlp
 
     monkeypatch.setattr(function, "OTLP_ENDPOINT", "https://collector.example.com:4318")
     monkeypatch.setattr(function, "OTLP_PROTOCOL", "http/protobuf")
@@ -1137,8 +1355,9 @@ def test_http_protobuf_export(monkeypatch, synthetic_record):
     response_cm = MagicMock()
     response_cm.__enter__.return_value.read.return_value = b""
 
+    request = parse_metrics_requests(base64.b64decode(synthetic_record))[0]
     with patch("urllib.request.urlopen", return_value=response_cm) as mock_urlopen:
-        assert send_to_otlp(base64.b64decode(synthetic_record)) is True
+        assert send_to_otlp(request) is True
 
         mock_urlopen.assert_called_once()
         http_request = mock_urlopen.call_args[0][0]
@@ -1159,17 +1378,18 @@ def test_http_protobuf_export_failure_retries(monkeypatch, synthetic_record):
     import urllib.error
 
     import otel_cw_metrics_python.function as function
-    from otel_cw_metrics_python.function import send_to_otlp
+    from otel_cw_metrics_python.function import parse_metrics_requests, send_to_otlp
 
     monkeypatch.setattr(function, "OTLP_ENDPOINT", "https://collector.example.com:4318")
     monkeypatch.setattr(function, "OTLP_PROTOCOL", "http/protobuf")
     monkeypatch.setattr(function, "HTTP_RETRY_BACKOFF_SECONDS", 0)
 
+    request = parse_metrics_requests(base64.b64decode(synthetic_record))[0]
     with patch(
         "urllib.request.urlopen",
         side_effect=urllib.error.URLError("connection refused"),
     ) as mock_urlopen:
-        assert send_to_otlp(base64.b64decode(synthetic_record)) is False
+        assert send_to_otlp(request) is False
         assert mock_urlopen.call_count == function.HTTP_RETRY_ATTEMPTS
 
 
@@ -1379,3 +1599,40 @@ def test_handler_emits_forwarder_metrics(synthetic_record):
         args = mock_emit.call_args
         assert args[0][0] == 1  # records_processed
         assert args[0][1] == 0  # records_failed
+
+
+def test_export_grpc_accepts_gzip_response(monkeypatch):
+    """A gzip-compressed gRPC response, as grpc-go servers such as Alloy send
+    for a gzipped request, is decoded rather than failing the export."""
+    from concurrent import futures
+
+    import grpc
+    from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2_grpc
+
+    import otel_cw_metrics_python.function as function
+
+    class GzipMetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+        def Export(self, request, context):
+            context.set_compression(grpc.Compression.Gzip)
+            # gRPC core sends a message uncompressed when gzip would not
+            # shrink it, so the response must be large enough to compress
+            return metrics_service_pb2.ExportMetricsServiceResponse(
+                partial_success=metrics_service_pb2.ExportMetricsPartialSuccess(
+                    error_message="x" * 4096
+                )
+            )
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+    metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(
+        GzipMetricsServicer(), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", f"grpc://127.0.0.1:{port}")
+    monkeypatch.setattr(function, "_stub", None)
+    try:
+        function._export_grpc(
+            metrics_service_pb2.ExportMetricsServiceRequest(), timeout=5, auth_token="t"
+        )
+    finally:
+        server.stop(None)

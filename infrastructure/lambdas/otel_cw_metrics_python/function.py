@@ -35,13 +35,12 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 OTLP_ENDPOINT = os.environ.get("OTLP_ENDPOINT", "")
-OTLP_AUTH_TOKEN = os.environ.get("OTLP_AUTH_TOKEN", "")
-OTLP_AUTH_TOKEN_MAP_ENV = os.environ.get("OTLP_AUTH_TOKEN_MAP", "")
-OTLP_AUTH_TOKEN_SECRET_ARN_MAP_ENV = os.environ.get(
-    "OTLP_AUTH_TOKEN_SECRET_ARN_MAP", ""
-)
+OTLP_AUTH_TOKEN_SECRET_ID_MAP_ENV = os.environ.get("OTLP_AUTH_TOKEN_SECRET_ID_MAP", "")
 OTEL_ATTRIBUTE_AUTH_TOKEN_MAP_ENV = os.environ.get("OTEL_ATTRIBUTE_AUTH_TOKEN_MAP", "")
 OTLP_PROTOCOL = os.environ.get("OTLP_PROTOCOL", "grpc")
+OTLP_MAX_BATCH_BYTES = int(os.environ.get("OTLP_MAX_BATCH_BYTES", "4194304"))
+if OTLP_MAX_BATCH_BYTES <= 0:
+    raise ValueError("OTLP_MAX_BATCH_BYTES must be a positive integer")
 
 # "aws" passes metrics through (with Dimensions expanded); "prom" rewrites them
 # into prometheus-style series named like yet-another-cloudwatch-exporter's
@@ -68,90 +67,47 @@ def _parse_resource_attributes(env: str) -> dict[str, str]:
     }
 
 
-def _parse_auth_token_map(
-    otlp_auth_token: str, otlp_auth_token_map_env: str
-) -> dict[str, str]:
-    single = otlp_auth_token.strip()
-    mapped = otlp_auth_token_map_env.strip()
+def _fetch_auth_tokens_from_secrets(secret_id_map_env: str) -> dict[str, str]:
+    """Fetch named auth tokens from Secrets Manager.
 
-    if single and mapped:
-        raise ValueError("Set either OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP, not both")
-
-    if single:
-        return {"default": single}
-
-    if not mapped:
-        raise ValueError("Set OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP")
-
-    raw = json.loads(mapped)
+    ``secret_id_map_env`` is a JSON object of ``{token_name: secret_id_or_arn}``.
+    Only the secret references live in the environment; token values are read
+    once per cold start."""
+    raw = json.loads(secret_id_map_env)
     if not isinstance(raw, dict):
-        raise ValueError("OTLP_AUTH_TOKEN_MAP must be a JSON object")
+        raise ValueError("OTLP_AUTH_TOKEN_SECRET_ID_MAP must be a JSON object")
+
+    import boto3  # lazy: only needed when secrets are fetched at runtime
+
+    client = boto3.client("secretsmanager")
+    tokens: dict[str, str] = {}
+    for name, secret_id in raw.items():
+        if not isinstance(name, str) or not isinstance(secret_id, str):
+            raise ValueError(
+                "OTLP_AUTH_TOKEN_SECRET_ID_MAP must map token names to secret IDs"
+            )
+        response = client.get_secret_value(SecretId=secret_id.strip())
+        tokens[name.strip()] = response["SecretString"]
+    return tokens
+
+
+def _parse_auth_token_map(secret_id_map_env: str) -> dict[str, str]:
+    """Resolve the named auth tokens referenced by OTLP_AUTH_TOKEN_SECRET_ID_MAP."""
+    secret_ids = secret_id_map_env.strip()
+    if not secret_ids:
+        raise ValueError("Set OTLP_AUTH_TOKEN_SECRET_ID_MAP")
 
     parsed = {
-        name.strip(): token.strip()
-        for name, token in raw.items()
-        if isinstance(name, str)
-        and isinstance(token, str)
-        and name.strip()
-        and token.strip()
-    }
-    if "default" not in parsed:
-        raise ValueError("OTLP_AUTH_TOKEN_MAP must include a non-empty 'default' token")
-    return parsed
-
-
-def _parse_auth_token_secret_arn_map(env: str) -> dict[str, str]:
-    if not env.strip():
-        return {}
-    raw = json.loads(env)
-    if not isinstance(raw, dict):
-        raise ValueError("OTLP_AUTH_TOKEN_SECRET_ARN_MAP must be a JSON object")
-    parsed = {
-        name.strip(): arn.strip()
-        for name, arn in raw.items()
-        if isinstance(name, str)
-        and isinstance(arn, str)
-        and name.strip()
-        and arn.strip()
+        name: token.strip()
+        for name, token in _fetch_auth_tokens_from_secrets(secret_ids).items()
+        if name and token.strip()
     }
     if "default" not in parsed:
         raise ValueError(
-            "OTLP_AUTH_TOKEN_SECRET_ARN_MAP must include a non-empty 'default' ARN"
-        )
-    if any(
-        not re.fullmatch(r"arn:[^:]+:secretsmanager:[^:]+:\d{12}:secret:.+", arn)
-        for arn in parsed.values()
-    ):
-        raise ValueError(
-            "OTLP_AUTH_TOKEN_SECRET_ARN_MAP values must be Secrets Manager ARNs"
+            "OTLP_AUTH_TOKEN_SECRET_ID_MAP must include a 'default' secret "
+            "with a non-empty token"
         )
     return parsed
-
-
-def _get_auth_token(token_name: str) -> str:
-    token = AUTH_TOKEN_MAP.get(token_name, "").strip()
-    if token:
-        return token
-    secret_arn = AUTH_TOKEN_SECRET_ARN_MAP.get(token_name)
-    if not secret_arn:
-        raise ValueError(f"No auth token is configured for token name '{token_name}'")
-
-    now = time.monotonic()
-    cached = _secret_cache.get(secret_arn)
-    if cached is not None and cached[0] > now:
-        return cached[1]
-
-    global _secrets_manager_client
-    if _secrets_manager_client is None:
-        import boto3
-
-        _secrets_manager_client = boto3.client("secretsmanager")
-    response = _secrets_manager_client.get_secret_value(SecretId=secret_arn)
-    secret = response.get("SecretString")
-    if not isinstance(secret, str) or not secret.strip():
-        raise ValueError("The configured OTLP auth secret has no non-empty SecretString")
-    _secret_cache[secret_arn] = (now + AUTH_TOKEN_CACHE_TTL_SECONDS, secret.strip())
-    return secret.strip()
 
 
 def _parse_attribute_auth_token_mappings(env: str) -> list[AttributeAuthTokenMapping]:
@@ -196,24 +152,11 @@ def _validate_attribute_auth_token_mappings(
 
 
 OTEL_RESOURCE_ATTRIBUTES = _parse_resource_attributes(OTEL_RESOURCE_ATTRIBUTES_ENV)
-AUTH_TOKEN_SECRET_ARN_MAP = _parse_auth_token_secret_arn_map(
-    OTLP_AUTH_TOKEN_SECRET_ARN_MAP_ENV
-)
-if AUTH_TOKEN_SECRET_ARN_MAP and (OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP_ENV):
-    raise ValueError("Set either direct OTLP auth tokens or secret ARN references, not both")
-AUTH_TOKEN_MAP = (
-    {}
-    if AUTH_TOKEN_SECRET_ARN_MAP
-    else _parse_auth_token_map(OTLP_AUTH_TOKEN, OTLP_AUTH_TOKEN_MAP_ENV)
-)
-TOKEN_NAME_MAP = AUTH_TOKEN_SECRET_ARN_MAP or AUTH_TOKEN_MAP
-AUTH_TOKEN_CACHE_TTL_SECONDS = 300
-_secret_cache: dict[str, tuple[float, str]] = {}
-_secrets_manager_client: Any = None
+AUTH_TOKEN_MAP = _parse_auth_token_map(OTLP_AUTH_TOKEN_SECRET_ID_MAP_ENV)
 ATTRIBUTE_AUTH_TOKEN_MAPPINGS = _parse_attribute_auth_token_mappings(
     OTEL_ATTRIBUTE_AUTH_TOKEN_MAP_ENV
 )
-_validate_attribute_auth_token_mappings(ATTRIBUTE_AUTH_TOKEN_MAPPINGS, TOKEN_NAME_MAP)
+_validate_attribute_auth_token_mappings(ATTRIBUTE_AUTH_TOKEN_MAPPINGS, AUTH_TOKEN_MAP)
 
 if not OTLP_ENDPOINT:
     logger.error("OTLP_ENDPOINT not configured")
@@ -655,7 +598,10 @@ def _log_partial_success(
 
 
 def _default_auth_token() -> str:
-    return _get_auth_token("default")
+    token = AUTH_TOKEN_MAP.get("default", "").strip()
+    if not token:
+        raise ValueError("A non-empty default auth token must be configured")
+    return token
 
 
 def _resolve_auth_token_for_resource_metrics(
@@ -670,7 +616,7 @@ def _resolve_auth_token_for_resource_metrics(
     for mapping in ATTRIBUTE_AUTH_TOKEN_MAPPINGS:
         if mapping.matches_attributes(attrs):
             selected_name = mapping.token_name
-    return _get_auth_token(selected_name)
+    return AUTH_TOKEN_MAP.get(selected_name, _default_auth_token())
 
 
 def _split_request_by_auth_token(
@@ -761,8 +707,11 @@ def _export_http(
 
 
 def send_to_otlp(
-    metrics_data: bytes, timeout: float = DEFAULT_EXPORT_TIMEOUT_SECONDS
+    request: metrics_service_pb2.ExportMetricsServiceRequest,
+    timeout: float = DEFAULT_EXPORT_TIMEOUT_SECONDS,
+    auth_token: str = "",
 ) -> bool:
+    """Export one batched request to the OTLP endpoint with the given auth token."""
     if not OTLP_ENDPOINT:
         logger.error("OTLP_ENDPOINT not configured")
         return False
@@ -770,19 +719,7 @@ def send_to_otlp(
     export = _export_http if OTLP_PROTOCOL == "http/protobuf" else _export_grpc
 
     try:
-        requests = parse_metrics_requests(metrics_data)
-
-        for request in requests:
-            transform_request(request)
-            if not any(
-                sm.metrics for rm in request.resource_metrics for sm in rm.scope_metrics
-            ):
-                # every metric was filtered out; nothing to send for this message
-                continue
-            for auth_token, batch_request in _split_request_by_auth_token(
-                request
-            ).items():
-                export(batch_request, timeout, auth_token)
+        export(request, timeout, auth_token or _default_auth_token())
         return True
     except grpc.RpcError as e:
         logger.error(f"gRPC error sending metrics: {e.code()} - {e.details()}")
@@ -914,58 +851,141 @@ def sanitize_for_log(value: Any) -> str:
     return sanitized or "<invalid>"
 
 
+@dataclasses.dataclass
+class _FirehoseBatch:
+    """ResourceMetrics accumulated for one auth token across Firehose records."""
+
+    resource_metrics: list[metrics_pb2.ResourceMetrics] = dataclasses.field(
+        default_factory=list
+    )
+    size: int = 0
+    contributors: set[int] = dataclasses.field(default_factory=set)
+
+
+def _varint_size(value: int) -> int:
+    size = 1
+    while value > 0x7F:
+        value >>= 7
+        size += 1
+    return size
+
+
+def _resource_metrics_size(rm: metrics_pb2.ResourceMetrics) -> int:
+    """Bytes a ResourceMetrics adds to an ExportMetricsServiceRequest (tag + length + body)."""
+    size: int = rm.ByteSize()
+    return 1 + _varint_size(size) + size
+
+
+def _record_resource_metrics(
+    data: bytes,
+) -> dict[str, list[metrics_pb2.ResourceMetrics]]:
+    """Parse and transform one Firehose record, grouping its ResourceMetrics by auth token."""
+    grouped: dict[str, list[metrics_pb2.ResourceMetrics]] = {}
+    for request in parse_metrics_requests(data):
+        transform_request(request)
+        for token, token_request in _split_request_by_auth_token(request).items():
+            # skip resources whose metrics were all filtered out
+            grouped.setdefault(token, []).extend(
+                rm
+                for rm in token_request.resource_metrics
+                if any(sm.metrics for sm in rm.scope_metrics)
+            )
+    return {token: rms for token, rms in grouped.items() if rms}
+
+
+def _send_firehose_batch(
+    token: str,
+    batch: _FirehoseBatch,
+    output_records: list[dict[str, str]],
+    context: Any,
+) -> None:
+    timeout = remaining_timeout(context)
+    if timeout <= 0:
+        logger.error("Lambda deadline too close, failing batch without sending")
+    request = metrics_service_pb2.ExportMetricsServiceRequest(
+        resource_metrics=batch.resource_metrics
+    )
+    if timeout <= 0 or not send_to_otlp(request, timeout, token):
+        for contributor in batch.contributors:
+            output_records[contributor]["result"] = "ProcessingFailed"
+
+
+def _enqueue_resource_metrics(
+    token: str,
+    resource_metrics: list[metrics_pb2.ResourceMetrics],
+    index: int,
+    safe_record_id: str,
+    batches: dict[str, _FirehoseBatch],
+    output_records: list[dict[str, str]],
+    context: Any,
+) -> None:
+    for rm in resource_metrics:
+        size = _resource_metrics_size(rm)
+        if size > OTLP_MAX_BATCH_BYTES:
+            logger.error(
+                f"Resource metrics exceed OTLP_MAX_BATCH_BYTES for {safe_record_id}"
+            )
+            output_records[index]["result"] = "ProcessingFailed"
+            continue
+        batch = batches.setdefault(token, _FirehoseBatch())
+        if batch.size + size > OTLP_MAX_BATCH_BYTES:
+            _send_firehose_batch(token, batch, output_records, context)
+            batch = batches[token] = _FirehoseBatch()
+        batch.resource_metrics.append(rm)
+        batch.size += size
+        batch.contributors.add(index)
+
+
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    output_records = []
-    records_processed = 0
-    records_failed = 0
+    """Handle a Kinesis Firehose transform event.
+
+    ResourceMetrics from every record are batched per auth token (subject to
+    OTLP_MAX_BATCH_BYTES) so resources from different records share an export.
+    A failed export marks every contributing record ``ProcessingFailed``."""
+    output_records: list[dict[str, str]] = []
+    batches: dict[str, _FirehoseBatch] = {}
     export_duration_ms = 0.0
 
     for record in event.get("records", []):
         record_id = record["recordId"]
         log_record_id = sanitize_for_log(record_id)
+        index = len(output_records)
+        output_records.append(
+            {"recordId": record_id, "result": "Dropped", "data": record["data"]}
+        )
         try:
-            timeout = remaining_timeout(context)
-            if timeout <= 0:
+            if remaining_timeout(context) <= 0:
                 logger.error(
                     f"Lambda deadline too close, failing record {log_record_id} without sending"
                 )
-                success = False
-            else:
-                payload = base64.b64decode(record["data"])
-                start = time.monotonic()
-                success = send_to_otlp(payload, timeout)
-                export_duration_ms += (time.monotonic() - start) * 1000
+                output_records[index]["result"] = "ProcessingFailed"
+                continue
 
-            records_processed += 1
-            if success:
-                output_records.append(
-                    {"recordId": record_id, "result": "Dropped", "data": record["data"]}
+            grouped = _record_resource_metrics(base64.b64decode(record["data"]))
+            start = time.monotonic()
+            for token, resource_metrics in grouped.items():
+                _enqueue_resource_metrics(
+                    token,
+                    resource_metrics,
+                    index,
+                    log_record_id,
+                    batches,
+                    output_records,
+                    context,
                 )
-            else:
-                records_failed += 1
-                output_records.append(
-                    {
-                        "recordId": record_id,
-                        "result": "ProcessingFailed",
-                        "data": record["data"],
-                    }
-                )
-
+            export_duration_ms += (time.monotonic() - start) * 1000
         except Exception:
             logger.exception(f"Error processing record {log_record_id}")
-            records_processed += 1
-            records_failed += 1
-            output_records.append(
-                {
-                    "recordId": record_id,
-                    "result": "ProcessingFailed",
-                    "data": record["data"],
-                }
-            )
+            output_records[index]["result"] = "ProcessingFailed"
+
+    start = time.monotonic()
+    for token, batch in batches.items():
+        _send_firehose_batch(token, batch, output_records, context)
+    export_duration_ms += (time.monotonic() - start) * 1000
 
     emit_forwarder_metrics(
-        records_processed,
-        records_failed,
+        len(output_records),
+        sum(record["result"] == "ProcessingFailed" for record in output_records),
         export_duration_ms,
         timeout=remaining_timeout(context),
     )
