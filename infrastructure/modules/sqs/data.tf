@@ -24,7 +24,7 @@ data "aws_iam_policy_document" "queue" {
     for_each = var.publisher_statements
 
     content {
-      sid    = substr(regexreplace(statement.key, "[^A-Za-z0-9]", ""), 0, 80)
+      sid    = substr(replace(statement.key, "/[^A-Za-z0-9]/", ""), 0, 80)
       effect = "Allow"
 
       actions   = ["sqs:SendMessage"]
