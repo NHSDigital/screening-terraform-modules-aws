@@ -38,6 +38,17 @@ variable "filter_pattern" {
   default     = ""
 }
 
+variable "filter_name" {
+  description = "Optional explicit subscription filter name. When null, the name is derived from module.this.id. Set the same name across log groups, and in any other tool that enrols groups, so a group is never subscribed twice."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.filter_name == null || can(regex("^[^:*]{1,512}$", var.filter_name))
+    error_message = "filter_name must be 1-512 characters and must not contain ':' or '*'."
+  }
+}
+
 variable "distribution" {
   description = "Distribution method supported by the selected destination."
   type        = string

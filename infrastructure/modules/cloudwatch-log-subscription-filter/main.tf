@@ -11,7 +11,7 @@ module "subscription_filter" {
 
   create = module.this.enabled
 
-  name            = module.this.id
+  name            = coalesce(var.filter_name, module.this.id)
   log_group_name  = var.log_group_name
   destination_arn = var.destination_arn
   role_arn        = var.role_arn
