@@ -151,6 +151,28 @@ module "lambda_with_layers" {
 - Manage Lambda function versions or aliases; use native `aws_lambda_alias` resources if needed.
 - Provide custom IAM policies beyond the four AWS-managed policies; use the `iam` module to create custom policies and attach them separately.
 
+### Dependencies with compiled extensions
+
+A plain `source_path` is packaged as before, and `pip` installs `requirements.txt` for the machine running Terraform. For packages with compiled extensions (for example `grpcio` or `protobuf`) that produces binaries for the wrong operating system or Python version. Set `bundle_files` to build the dependencies as manylinux wheels for the function's `architectures` and `python_version` instead. Only the listed files and the installed dependencies are packaged, in a temporary directory, so tests and documentation stay out of the zip:
+
+```hcl
+module "forwarder" {
+  source = "../lambda"
+
+  # ...
+  python_version = "python3.12"
+  architectures  = ["arm64"]
+  source_path    = "${path.module}/../../lambdas/otel_cw_logs_python"
+  bundle_files   = ["function.py"]
+}
+```
+
+This needs `python3` with `pip` and access to PyPI on the machine running Terraform.
+
+### Log group, versions and sizing
+
+The wrapper creates the function's log group, so do not create a second resource with the same name. Use `cloudwatch_logs_retention_in_days` and `cloudwatch_logs_kms_key_id` to control it; without a retention period log events never expire. `publish = true` publishes a version on every change (see the `lambda_function_version` output) so callers can target an alias. `memory_size`, `reserved_concurrent_executions` and `architectures` default to the Lambda defaults.
+
 <!-- vale off -->
 <!-- markdownlint-disable -->
 <!-- BEGIN_TF_DOCS -->
@@ -190,10 +212,14 @@ module "lambda_with_layers" {
 | ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_additional_tag_map"></a> [additional\_tag\_map](#input\_additional\_tag\_map) | Additional key-value pairs to add to each map in `tags_as_list_of_maps`. Not added to `tags` or `id`.<br/>This is for some rare cases where resources want additional configuration of tags<br/>and therefore take a list of maps with tag key, value, and additional configuration. | `map(string)` | `{}` | no |
 | <a name="input_application_role"></a> [application\_role](#input\_application\_role) | The role the application is performing | `string` | `"General"` | no |
+| <a name="input_architectures"></a> [architectures](#input\_architectures) | Instruction set architecture, ["x86\_64"] or ["arm64"]. When null, the Lambda default (x86\_64) applies. | `list(string)` | `null` | no |
 | <a name="input_attach_cloudwatch_logs_policy"></a> [attach\_cloudwatch\_logs\_policy](#input\_attach\_cloudwatch\_logs\_policy) | Whether the upstream Lambda module attaches its default CloudWatch Logs policy. Disable this when log permissions are included in execution\_policy\_json. | `bool` | `true` | no |
 | <a name="input_attach_default_policies"></a> [attach\_default\_policies](#input\_attach\_default\_policies) | Whether to attach the four legacy AWS-managed execution policies. Disable this when supplying a least-privilege execution\_policy\_json. | `bool` | `true` | no |
 | <a name="input_attributes"></a> [attributes](#input\_attributes) | ID element. Additional attributes (e.g. `workers` or `cluster`) to add to `id`,<br/>in the order they appear in the list. New attributes are appended to the<br/>end of the list. The elements of the list are joined by the `delimiter`<br/>and treated as a single ID element. | `list(string)` | `[]` | no |
 | <a name="input_aws_region"></a> [aws\_region](#input\_aws\_region) | The AWS region | `string` | `"eu-west-2"` | no |
+| <a name="input_bundle_files"></a> [bundle\_files](#input\_bundle\_files) | Optional list of files (relative to source\_path) to package together with the dependencies<br/>in requirements.txt, installed as manylinux wheels for the function's architecture and Python<br/>version. Use this for dependencies with compiled extensions (e.g. grpcio, protobuf), which<br/>would otherwise be built for the machine running Terraform. Requires python3 with pip on that<br/>machine. When null (default), source\_path is packaged as before. | `list(string)` | `null` | no |
+| <a name="input_cloudwatch_logs_kms_key_id"></a> [cloudwatch\_logs\_kms\_key\_id](#input\_cloudwatch\_logs\_kms\_key\_id) | Optional customer-managed KMS key ARN for the function's log group. | `string` | `null` | no |
+| <a name="input_cloudwatch_logs_retention_in_days"></a> [cloudwatch\_logs\_retention\_in\_days](#input\_cloudwatch\_logs\_retention\_in\_days) | Retention in days of the function's log group, which this module creates. When null, log events never expire. | `number` | `null` | no |
 | <a name="input_context"></a> [context](#input\_context) | Single object for setting entire context at once.<br/>See description of individual variables for details.<br/>Leave string and numeric variables as `null` to use default value.<br/>Individual variable settings (non-null) override settings in context object,<br/>except for attributes, tags, and additional\_tag\_map, which are merged. | `any` | <pre>{<br/>  "additional_tag_map": {},<br/>  "attributes": [],<br/>  "delimiter": null,<br/>  "descriptor_formats": {},<br/>  "enabled": true,<br/>  "environment": null,<br/>  "id_length_limit": null,<br/>  "label_key_case": null,<br/>  "label_order": [],<br/>  "label_value_case": null,<br/>  "labels_as_tags": [<br/>    "unset"<br/>  ],<br/>  "name": null,<br/>  "project": null,<br/>  "regex_replace_chars": null,<br/>  "region": null,<br/>  "service": null,<br/>  "stack": null,<br/>  "tags": {},<br/>  "terraform_source": null,<br/>  "workspace": null<br/>}</pre> | no |
 | <a name="input_data_classification"></a> [data\_classification](#input\_data\_classification) | Used to identify the data classification of the resource, e.g 1-5 | `string` | `"n/a"` | no |
 | <a name="input_data_type"></a> [data\_type](#input\_data\_type) | The tag data\_type | `string` | `"None"` | no |
@@ -213,14 +239,17 @@ module "lambda_with_layers" {
 | <a name="input_label_value_case"></a> [label\_value\_case](#input\_label\_value\_case) | Controls the letter case of ID elements (labels) as included in `id`,<br/>set as tag values, and output by this module individually.<br/>Does not affect values of tags passed in via the `tags` input.<br/>Possible values: `lower`, `title`, `upper` and `none` (no transformation).<br/>Set this to `title` and set `delimiter` to `""` to yield Pascal Case IDs.<br/>Default value: `lower`. | `string` | `null` | no |
 | <a name="input_labels_as_tags"></a> [labels\_as\_tags](#input\_labels\_as\_tags) | Set of labels (ID elements) to include as tags in the `tags` output.<br/>Default is to include all labels.<br/>Tags with empty values will not be included in the `tags` output.<br/>Set to `[]` to suppress all generated tags.<br/>**Notes:**<br/>  The value of the `name` tag, if included, will be the `id`, not the `name`.<br/>  Unlike other `null-label` inputs, the initial setting of `labels_as_tags` cannot be<br/>  changed in later chained modules. Attempts to change it will be silently ignored. | `set(string)` | <pre>[<br/>  "default"<br/>]</pre> | no |
 | <a name="input_layers"></a> [layers](#input\_layers) | List of Lambda Layer ARNs to attach to the function | `list(string)` | `[]` | no |
+| <a name="input_memory_size"></a> [memory\_size](#input\_memory\_size) | Memory in MB available to the function at runtime. | `number` | `128` | no |
 | <a name="input_name"></a> [name](#input\_name) | ID element. Usually the component or solution name, e.g. 'app' or 'jenkins'.<br/>This is the only ID element not also included as a `tag`.<br/>The "name" tag is set to the full `id` string. There is no tag with the value of the `name` input. | `string` | `null` | no |
 | <a name="input_on_off_pattern"></a> [on\_off\_pattern](#input\_on\_off\_pattern) | Used to turn resources on and off based on a time pattern | `string` | `"n/a"` | no |
 | <a name="input_owner"></a> [owner](#input\_owner) | The name and or NHS.net email address of the service owner | `string` | `"None"` | no |
 | <a name="input_project"></a> [project](#input\_project) | ID element. A project identifier, indicating the name or role of the project the resource is for, such as `website` or `api` | `string` | `null` | no |
 | <a name="input_public_facing"></a> [public\_facing](#input\_public\_facing) | Whether this resource is public facing | `bool` | `false` | no |
+| <a name="input_publish"></a> [publish](#input\_publish) | Whether to publish a new Lambda version on each change, so callers can target an alias. | `bool` | `false` | no |
 | <a name="input_python_version"></a> [python\_version](#input\_python\_version) | The Python version to use for the Lambda function | `string` | n/a | yes |
 | <a name="input_regex_replace_chars"></a> [regex\_replace\_chars](#input\_regex\_replace\_chars) | Terraform regular expression (regex) string.<br/>Characters matching the regex will be removed from the ID elements.<br/>If not set, `"/[^a-zA-Z0-9-]/"` is used to remove all characters other than hyphens, letters and digits. | `string` | `null` | no |
 | <a name="input_region"></a> [region](#input\_region) | ID element \_(Rarely used, not included by default)\_.  Usually an abbreviation of the selected AWS region e.g. 'uw2', 'ew2' or 'gbl' for resources like IAM roles that have no region | `string` | `null` | no |
+| <a name="input_reserved_concurrent_executions"></a> [reserved\_concurrent\_executions](#input\_reserved\_concurrent\_executions) | Reserved concurrent executions. -1 removes the limit and 0 stops the function being invoked. | `number` | `-1` | no |
 | <a name="input_service"></a> [service](#input\_service) | ID element. Usually an abbreviation of your service directorate name, e.g. 'bcss' or 'csms', to help ensure generated IDs are globally unique | `string` | `null` | no |
 | <a name="input_service_category"></a> [service\_category](#input\_service\_category) | The tag service\_category | `string` | `"n/a"` | no |
 | <a name="input_source_path"></a> [source\_path](#input\_source\_path) | Optional override for the directory containing the Lambda's source code.<br/>Resolved relative to the root module (the stack) at plan/apply time.<br/><br/>When null (default), the module falls back to the historical layout<br/>`../../lambdas/<handler_prefix>/`, which expects sources under a top-level<br/>`infrastructure_v2/lambdas/` directory.<br/><br/>Set this to keep a stack's Lambda source co-located with the stack,<br/>e.g. source\_path = "lambdas/slack-notifier". | `string` | `null` | no |
@@ -241,6 +270,7 @@ module "lambda_with_layers" {
 | <a name="output_arn"></a> [arn](#output\_arn) | Invoke ARN of the Lambda function. |
 | <a name="output_function_name"></a> [function\_name](#output\_function\_name) | Name of the Lambda function. |
 | <a name="output_lambda_arn"></a> [lambda\_arn](#output\_lambda\_arn) | ARN of the Lambda function. |
+| <a name="output_lambda_function_version"></a> [lambda\_function\_version](#output\_lambda\_function\_version) | Latest published version of the Lambda function. Only meaningful when publish is true. |
 | <a name="output_lambda_log_group_name"></a> [lambda\_log\_group\_name](#output\_lambda\_log\_group\_name) | CloudWatch Logs log group name for the Lambda function. |
 | <a name="output_role_name"></a> [role\_name](#output\_role\_name) | IAM role name used by the Lambda function. |
 <!-- END_TF_DOCS -->

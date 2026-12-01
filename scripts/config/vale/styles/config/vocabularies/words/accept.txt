@@ -117,3 +117,9 @@ vault_name
 (VPC|[Vv]pc)
 [Uu][Uu][Ii][Dd]
 yq
+gzip
+gzipped
+manylinux
+OTel
+protobuf
+unredacted

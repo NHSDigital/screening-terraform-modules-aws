@@ -23,3 +23,8 @@ output "lambda_log_group_name" {
   description = "CloudWatch Logs log group name for the Lambda function."
   value       = "/aws/lambda/${module.lambda_function.lambda_function_name}"
 }
+
+output "lambda_function_version" {
+  description = "Latest published version of the Lambda function. Only meaningful when publish is true."
+  value       = module.lambda_function.lambda_function_version
+}
