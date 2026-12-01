@@ -1,5 +1,6 @@
 import base64
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -26,12 +27,14 @@ from opentelemetry.proto.resource.v1 import resource_pb2
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
+SERVICE_NAME = "service.name"
+CLOUD_PROVIDER = "cloud.provider"
+CLOUD_REGION = "cloud.region"
+RECORDS_UNIT = "{records}"
+RECORD_TYPE_CWLOGS = "cwlogs"
+
 OTLP_ENDPOINT = os.environ.get("OTLP_ENDPOINT", "")
-OTLP_AUTH_TOKEN = os.environ.get("OTLP_AUTH_TOKEN", "")
-OTLP_AUTH_TOKEN_MAP_ENV = os.environ.get("OTLP_AUTH_TOKEN_MAP", "")
-OTLP_AUTH_TOKEN_SECRET_ARN_MAP_ENV = os.environ.get(
-    "OTLP_AUTH_TOKEN_SECRET_ARN_MAP", ""
-)
+OTLP_AUTH_TOKEN_SECRET_ID_MAP_ENV = os.environ.get("OTLP_AUTH_TOKEN_SECRET_ID_MAP", "")
 LOG_GROUP_AUTH_TOKEN_MAP_ENV = os.environ.get("LOG_GROUP_AUTH_TOKEN_MAP", "")
 OTEL_ATTRIBUTE_AUTH_TOKEN_MAP_ENV = os.environ.get("OTEL_ATTRIBUTE_AUTH_TOKEN_MAP", "")
 
@@ -39,6 +42,22 @@ OTEL_RESOURCE_ATTRIBUTES_ENV = os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "")
 LOG_GROUP_RESOURCE_ATTRIBUTES_ENV = os.environ.get("LOG_GROUP_RESOURCE_ATTRIBUTES", "")
 
 OTLP_PROTOCOL = os.environ.get("OTLP_PROTOCOL", "grpc")
+OTLP_MAX_BATCH_BYTES = int(os.environ.get("OTLP_MAX_BATCH_BYTES", "4194304"))
+if OTLP_MAX_BATCH_BYTES <= 0:
+    raise ValueError("OTLP_MAX_BATCH_BYTES must be a positive integer")
+
+
+def _parse_log_batch_details(value: str) -> bool:
+    if value in ("", "false"):
+        return False
+    if value == "true":
+        return True
+    raise ValueError("OTLP_LOG_BATCH_DETAILS must be true or false")
+
+
+OTLP_LOG_BATCH_DETAILS = _parse_log_batch_details(
+    os.environ.get("OTLP_LOG_BATCH_DETAILS", "")
+)
 
 RATE_LIMIT_ENV = os.environ.get("RATE_LIMIT", "")
 SANITIZE_FOR_LOG_REGEX = re.compile(r"[A-Za-z0-9._:/+=-]", re.ASCII)
@@ -157,91 +176,47 @@ def _normalize_log_group_selector_pattern(selector: str) -> str:
     return selector
 
 
-def _parse_auth_token_map(
-    otlp_auth_token: str, otlp_auth_token_map_env: str
-) -> dict[str, str]:
-    """Parse auth token config from OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP."""
-    single = otlp_auth_token.strip()
-    mapped = otlp_auth_token_map_env.strip()
+def _fetch_auth_tokens_from_secrets(secret_id_map_env: str) -> dict[str, str]:
+    """Fetch named auth tokens from Secrets Manager.
 
-    if single and mapped:
-        raise ValueError("Set either OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP, not both")
-
-    if single:
-        return {"default": single}
-
-    if not mapped:
-        raise ValueError("Set OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP")
-
-    raw = json.loads(mapped)
+    ``secret_id_map_env`` is a JSON object of ``{token_name: secret_id_or_arn}``.
+    Only the secret references live in the environment; token values are read
+    once per cold start."""
+    raw = json.loads(secret_id_map_env)
     if not isinstance(raw, dict):
-        raise ValueError("OTLP_AUTH_TOKEN_MAP must be a JSON object")
+        raise ValueError("OTLP_AUTH_TOKEN_SECRET_ID_MAP must be a JSON object")
+
+    import boto3  # lazy: only needed when secrets are fetched at runtime
+
+    client = boto3.client("secretsmanager")
+    tokens: dict[str, str] = {}
+    for name, secret_id in raw.items():
+        if not isinstance(name, str) or not isinstance(secret_id, str):
+            raise ValueError(
+                "OTLP_AUTH_TOKEN_SECRET_ID_MAP must map token names to secret IDs"
+            )
+        response = client.get_secret_value(SecretId=secret_id.strip())
+        tokens[name.strip()] = response["SecretString"]
+    return tokens
+
+
+def _parse_auth_token_map(secret_id_map_env: str) -> dict[str, str]:
+    """Resolve the named auth tokens referenced by OTLP_AUTH_TOKEN_SECRET_ID_MAP."""
+    secret_ids = secret_id_map_env.strip()
+    if not secret_ids:
+        raise ValueError("Set OTLP_AUTH_TOKEN_SECRET_ID_MAP")
 
     parsed = {
-        name.strip(): token.strip()
-        for name, token in raw.items()
-        if isinstance(name, str)
-        and isinstance(token, str)
-        and name.strip()
-        and token.strip()
-    }
-    if "default" not in parsed:
-        raise ValueError("OTLP_AUTH_TOKEN_MAP must include a non-empty 'default' token")
-    return parsed
-
-
-def _parse_auth_token_secret_arn_map(env: str) -> dict[str, str]:
-    if not env.strip():
-        return {}
-    raw = json.loads(env)
-    if not isinstance(raw, dict):
-        raise ValueError("OTLP_AUTH_TOKEN_SECRET_ARN_MAP must be a JSON object")
-    parsed = {
-        name.strip(): arn.strip()
-        for name, arn in raw.items()
-        if isinstance(name, str)
-        and isinstance(arn, str)
-        and name.strip()
-        and arn.strip()
+        name: token.strip()
+        for name, token in _fetch_auth_tokens_from_secrets(secret_ids).items()
+        if name and token.strip()
     }
     if "default" not in parsed:
         raise ValueError(
-            "OTLP_AUTH_TOKEN_SECRET_ARN_MAP must include a non-empty 'default' ARN"
-        )
-    if any(
-        not re.fullmatch(r"arn:[^:]+:secretsmanager:[^:]+:\d{12}:secret:.+", arn)
-        for arn in parsed.values()
-    ):
-        raise ValueError(
-            "OTLP_AUTH_TOKEN_SECRET_ARN_MAP values must be Secrets Manager ARNs"
+            "OTLP_AUTH_TOKEN_SECRET_ID_MAP must include a 'default' secret "
+            "with a non-empty token"
         )
     return parsed
-
-
-def _get_auth_token(token_name: str) -> str:
-    token = AUTH_TOKEN_MAP.get(token_name, "").strip()
-    if token:
-        return token
-    secret_arn = AUTH_TOKEN_SECRET_ARN_MAP.get(token_name)
-    if not secret_arn:
-        raise ValueError(f"No auth token is configured for token name '{token_name}'")
-
-    now = time.monotonic()
-    cached = _secret_cache.get(secret_arn)
-    if cached is not None and cached[0] > now:
-        return cached[1]
-
-    global _secrets_manager_client
-    if _secrets_manager_client is None:
-        import boto3
-
-        _secrets_manager_client = boto3.client("secretsmanager")
-    response = _secrets_manager_client.get_secret_value(SecretId=secret_arn)
-    secret = response.get("SecretString")
-    if not isinstance(secret, str) or not secret.strip():
-        raise ValueError("The configured OTLP auth secret has no non-empty SecretString")
-    _secret_cache[secret_arn] = (now + AUTH_TOKEN_CACHE_TTL_SECONDS, secret.strip())
-    return secret.strip()
 
 
 def _parse_log_group_auth_token_mappings(env: str) -> list[LogGroupAuthTokenMapping]:
@@ -310,7 +285,7 @@ def _parse_attribute_auth_token_mappings(
 def _validate_log_group_auth_token_mappings(
     mappings: list[LogGroupAuthTokenMapping], auth_token_map: dict[str, str]
 ) -> None:
-    """Validate mapping token names against OTLP_AUTH_TOKEN_MAP keys."""
+    """Validate mapping token names against OTLP_AUTH_TOKEN_SECRET_ID_MAP keys."""
     if any(m.token_name not in auth_token_map for m in mappings):
         raise ValueError("LOG_GROUP_AUTH_TOKEN_MAP references unknown auth token names")
 
@@ -318,7 +293,7 @@ def _validate_log_group_auth_token_mappings(
 def _validate_attribute_auth_token_mappings(
     mappings: list[AttributeAuthTokenMapping], auth_token_map: dict[str, str]
 ) -> None:
-    """Validate mapping token names against OTLP_AUTH_TOKEN_MAP keys."""
+    """Validate mapping token names against OTLP_AUTH_TOKEN_SECRET_ID_MAP keys."""
     if any(m.token_name not in auth_token_map for m in mappings):
         raise ValueError(
             "OTEL_ATTRIBUTE_AUTH_TOKEN_MAP references unknown auth token names"
@@ -326,33 +301,23 @@ def _validate_attribute_auth_token_mappings(
 
 
 OTEL_RESOURCE_ATTRIBUTES = _parse_resource_attributes(OTEL_RESOURCE_ATTRIBUTES_ENV)
-AUTH_TOKEN_SECRET_ARN_MAP = _parse_auth_token_secret_arn_map(
-    OTLP_AUTH_TOKEN_SECRET_ARN_MAP_ENV
-)
-if AUTH_TOKEN_SECRET_ARN_MAP and (OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP_ENV):
-    raise ValueError("Set either direct OTLP auth tokens or secret ARN references, not both")
-AUTH_TOKEN_MAP = (
-    {}
-    if AUTH_TOKEN_SECRET_ARN_MAP
-    else _parse_auth_token_map(OTLP_AUTH_TOKEN, OTLP_AUTH_TOKEN_MAP_ENV)
-)
-TOKEN_NAME_MAP = AUTH_TOKEN_SECRET_ARN_MAP or AUTH_TOKEN_MAP
-AUTH_TOKEN_CACHE_TTL_SECONDS = 300
-_secret_cache: dict[str, tuple[float, str]] = {}
-_secrets_manager_client: Any = None
+AUTH_TOKEN_MAP = _parse_auth_token_map(OTLP_AUTH_TOKEN_SECRET_ID_MAP_ENV)
 LOG_GROUP_AUTH_TOKEN_MAPPINGS = _parse_log_group_auth_token_mappings(
     LOG_GROUP_AUTH_TOKEN_MAP_ENV
 )
-_validate_log_group_auth_token_mappings(LOG_GROUP_AUTH_TOKEN_MAPPINGS, TOKEN_NAME_MAP)
+_validate_log_group_auth_token_mappings(LOG_GROUP_AUTH_TOKEN_MAPPINGS, AUTH_TOKEN_MAP)
 ATTRIBUTE_AUTH_TOKEN_MAPPINGS = _parse_attribute_auth_token_mappings(
     OTEL_ATTRIBUTE_AUTH_TOKEN_MAP_ENV
 )
-_validate_attribute_auth_token_mappings(ATTRIBUTE_AUTH_TOKEN_MAPPINGS, TOKEN_NAME_MAP)
+_validate_attribute_auth_token_mappings(ATTRIBUTE_AUTH_TOKEN_MAPPINGS, AUTH_TOKEN_MAP)
 
 
 def _default_auth_token() -> str:
     """Return the default auth token used when no selector matches."""
-    return _get_auth_token("default")
+    token = AUTH_TOKEN_MAP.get("default", "").strip()
+    if not token:
+        raise ValueError("A non-empty default auth token must be configured")
+    return token
 
 
 def _resolve_auth_token_for_log_record(
@@ -372,7 +337,7 @@ def _resolve_auth_token_for_log_record(
     for attr_mapping in ATTRIBUTE_AUTH_TOKEN_MAPPINGS:
         if attr_mapping.matches_attributes(merged_attrs):
             selected_name = attr_mapping.token_name
-    return _get_auth_token(selected_name)
+    return AUTH_TOKEN_MAP[selected_name]
 
 
 def _split_request_by_auth_token(
@@ -474,9 +439,45 @@ LOG_GROUP_RESOURCE_ATTRIBUTE_MAPPINGS: list[ResourceAttributeMapping] = (
 )
 
 LOG_GROUP_REGEX_ENV = os.environ.get("LOG_GROUP_REGEX", "")
-LOG_GROUP_REGEX: re.Pattern[str] | None = (
-    re.compile(LOG_GROUP_REGEX_ENV) if LOG_GROUP_REGEX_ENV else None
-)
+
+
+def _parse_log_group_regexes(env: str) -> list[re.Pattern[str]]:
+    """Parse ``LOG_GROUP_REGEX`` into an ordered list of compiled regexes.
+
+    Two formats are supported:
+
+    - **Simple** — a single regex string.
+    - **JSON array** — an array of regex strings, tried in order (first match
+      wins).
+
+    A value starting with ``[`` that is not a valid JSON string array is
+    treated as a single regex, so a plain character-class pattern still works.
+    Blank entries are skipped."""
+    stripped = env.strip()
+    if not stripped:
+        return []
+    patterns: list[str] = [stripped]
+    if stripped.startswith("["):
+        try:
+            raw = json.loads(stripped)
+        except json.JSONDecodeError:
+            raw = None
+        if isinstance(raw, list) and all(isinstance(p, str) for p in raw):
+            patterns = raw
+    regexes: list[re.Pattern[str]] = []
+    for index, pattern in enumerate(patterns):
+        pattern = pattern.strip()
+        if not pattern:
+            continue
+        try:
+            regexes.append(re.compile(pattern))
+        except re.error as err:
+            raise ValueError(f"invalid LOG_GROUP_REGEX[{index}]: {err}") from err
+    return regexes
+
+
+# LOG_GROUP_REGEX patterns, tried in order; the first match wins
+LOG_GROUP_REGEXES: list[re.Pattern[str]] = _parse_log_group_regexes(LOG_GROUP_REGEX_ENV)
 
 LOG_LINE_REGEX_ENV = os.environ.get("LOG_LINE_REGEX", "")
 
@@ -642,6 +643,395 @@ LOG_LINE_JSON_PATHS: list[JsonPathMapping] = _parse_json_path_mappings(
     LOG_LINE_JSON_PATHS_ENV
 )
 
+# ---------------------------------------------------------------------------
+# JSONPath (dependency-free subset, shared with the eventbridge forwarders)
+# ---------------------------------------------------------------------------
+
+_KEY = "key"
+_INDEX = "index"
+_WILDCARD = "wildcard"
+# explicit ASCII classes so Go (RE2) and Rust (regex) ports parse identically
+_BRACKET_REGEX = re.compile(
+    r"""\[[ \t\n\r\f\v]*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|(-?[0-9]+)|(\*))"""
+    r"""[ \t\n\r\f\v]*\]"""
+)
+_DOT_NAME_REGEX = re.compile(r"[^.\[\]]+")
+
+
+class JsonPath:
+    """A compiled JSONPath expression supporting a portable subset:
+
+    - ``$`` root (optional: ``user.email`` is treated as ``$.user.email``)
+    - ``.name`` / ``['name']`` / ``["name"]`` object keys (names may contain
+      ``-``; use brackets for keys with dots)
+    - ``[0]`` / ``[-1]`` array indexes
+    - ``.*`` / ``[*]`` wildcards over object values or array items
+
+    Recursive descent (``..``), filters and slices are deliberately not
+    supported so the same expressions behave identically in Go/Rust ports."""
+
+    __slots__ = ("expression", "segments")
+
+    def __init__(self, expression: str) -> None:
+        self.expression = expression
+        self.segments = _parse_json_path(expression)
+
+    def locate(self, root: Any) -> list[tuple[Any, Any]]:
+        """Return ``(container, key)`` references for every match."""
+        nodes = [root]
+        refs: list[tuple[Any, Any]] = []
+        for kind, arg in self.segments:
+            refs = [ref for node in nodes for ref in _step(node, kind, arg)]
+            nodes = [container[key] for container, key in refs]
+        return refs
+
+
+def _parse_json_path(expression: str) -> list[tuple[str, Any]]:
+    expr = expression.strip()
+    if not expr:
+        raise ValueError("JSONPath expression must not be empty")
+    pos = 0
+    if expr.startswith("$"):
+        pos = 1
+    elif not expr.startswith("["):
+        expr = f".{expr}"
+    segments: list[tuple[str, Any]] = []
+    while pos < len(expr):
+        if expr[pos] == ".":
+            segment, pos = _parse_dot_segment(expr, pos, expression)
+        elif expr[pos] == "[":
+            segment, pos = _parse_bracket_segment(expr, pos, expression)
+        else:
+            raise ValueError(f"Invalid JSONPath {expression!r} at offset {pos}")
+        segments.append(segment)
+    return segments
+
+
+def _parse_dot_segment(
+    expr: str, pos: int, expression: str
+) -> tuple[tuple[str, Any], int]:
+    if expr.startswith("..", pos):
+        raise ValueError(f"JSONPath recursive descent is not supported: {expression!r}")
+    if expr.startswith(".*", pos):
+        return (_WILDCARD, None), pos + 2
+    match = _DOT_NAME_REGEX.match(expr, pos + 1)
+    if match is None:
+        raise ValueError(f"Invalid JSONPath {expression!r} at offset {pos}")
+    return (_KEY, match.group(0)), match.end()
+
+
+def _parse_bracket_segment(
+    expr: str, pos: int, expression: str
+) -> tuple[tuple[str, Any], int]:
+    match = _BRACKET_REGEX.match(expr, pos)
+    if match is None:
+        raise ValueError(f"Invalid JSONPath {expression!r} at offset {pos}")
+    single, double, index, star = match.groups()
+    if star:
+        return (_WILDCARD, None), match.end()
+    if index is not None:
+        return (_INDEX, int(index)), match.end()
+    quoted = single if single is not None else double
+    return (_KEY, re.sub(r"\\(.)", r"\1", quoted)), match.end()
+
+
+def _step(node: Any, kind: str, arg: Any) -> list[tuple[Any, Any]]:
+    if kind == _KEY:
+        return [(node, arg)] if isinstance(node, dict) and arg in node else []
+    if kind == _INDEX:
+        if isinstance(node, list) and -len(node) <= arg < len(node):
+            return [(node, arg % len(node))]
+        return []
+    if isinstance(node, dict):
+        return [(node, key) for key in node]
+    if isinstance(node, list):
+        return [(node, i) for i in range(len(node))]
+    return []
+
+
+def _remove_refs(refs: list[tuple[Any, Any]]) -> None:
+    """Delete referenced entries; list items are removed highest index first so
+    wildcard removals don't shift the remaining indexes."""
+    for container, key in sorted(
+        refs, key=lambda ref: ref[1] if isinstance(ref[0], list) else -1, reverse=True
+    ):
+        del container[key]
+
+
+def _attr_string(value: Any) -> str:
+    """String form of a JSON value: strings as-is, anything else as compact
+    sorted-key JSON (the same form the eventbridge forwarders hash)."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+# ---------------------------------------------------------------------------
+# Log redaction
+# ---------------------------------------------------------------------------
+
+LOG_REDACTION_CONFIG_ENV = os.environ.get("LOG_REDACTION_CONFIG", "")
+LOG_REDACTION_CONFIG_FILE_ENV = os.environ.get("LOG_REDACTION_CONFIG_FILE", "")
+# default salt for "hash" redactions that don't set "salt" explicitly
+HASH_SALT = os.environ.get("HASH_SALT", "")
+DEFAULT_REDACTION = "[REDACTED]"
+# allowed actions per selector kind, in the order error messages list them
+REDACTION_ACTIONS = {
+    "regex": ["hash", "redact"],
+    "path": ["hash", "redact", "remove"],
+}
+REDACTION_ACTION_KEYS = {"redact": {"replacement"}, "hash": {"salt"}, "remove": set()}
+# JSON insignificant whitespace (RFC 8259), kept verbatim after a redacted body
+JSON_WHITESPACE = " \t\n\r"
+
+
+def _reject_json_constant(name: str) -> Any:
+    """Reject NaN / Infinity, which Python accepts but the Go / Rust ports don't."""
+    raise ValueError(f"invalid JSON constant {name}")
+
+
+class RedactionRule:
+    """A redaction applied to each log message before export.
+
+    ``regex`` rules rewrite the raw message text (JSON or not); ``path`` rules
+    rewrite the value(s) a JSONPath selects inside a JSON-structured message."""
+
+    __slots__ = ("action", "log_group_regex", "path", "regex", "replacement", "salt")
+
+    def __init__(
+        self,
+        action: str,
+        regex: re.Pattern[str] | None = None,
+        path: JsonPath | None = None,
+        replacement: str = DEFAULT_REDACTION,
+        salt: str = "",
+        log_group_regex: re.Pattern[str] | None = None,
+    ) -> None:
+        self.action = action
+        self.regex = regex
+        self.path = path
+        self.replacement = replacement
+        self.salt = salt
+        self.log_group_regex = log_group_regex
+
+    def matches_log_group(self, log_group: str) -> bool:
+        """Return True if this rule applies to *log_group*."""
+        if self.log_group_regex is None:
+            return True
+        return self.log_group_regex.search(log_group) is not None
+
+    def mask(self, text: str) -> str:
+        """The value that replaces redacted *text*."""
+        if self.action == "hash":
+            return hashlib.sha256(f"{self.salt}{text}".encode()).hexdigest()
+        return self.replacement
+
+    def apply_regex(self, message: str) -> str:
+        """Replace every match in *message*; when the pattern has capture
+        groups only the participating groups are replaced, so context such as
+        ``secret=`` can be kept. Empty spans are never replaced, and a group
+        nested in (or overlapping) an already replaced span is skipped."""
+        assert self.regex is not None
+        spans: list[tuple[int, int]] = []
+        for match in self.regex.finditer(message):
+            if self.regex.groups == 0:
+                spans.append(match.span())
+                continue
+            spans.extend(
+                match.span(group)
+                for group in range(1, self.regex.groups + 1)
+                if match.start(group) != -1
+            )
+        parts: list[str] = []
+        pos = 0
+        for start, end in sorted(spans, key=lambda span: (span[0], -span[1])):
+            if start == end or start < pos:
+                continue
+            parts.append(message[pos:start])
+            parts.append(self.mask(message[start:end]))
+            pos = end
+        parts.append(message[pos:])
+        return "".join(parts)
+
+    def apply_path(self, document: Any) -> bool:
+        """Redact the values selected by the JSONPath in place; return True
+        if anything matched."""
+        assert self.path is not None
+        refs = self.path.locate(document)
+        if not refs:
+            return False
+        if self.action == "remove":
+            _remove_refs(refs)
+            return True
+        for container, key in refs:
+            container[key] = self.mask(_attr_string(container[key]))
+        return True
+
+
+def _compile_redaction_regex(pattern: str, where: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as err:
+        raise ValueError(f"{where} is invalid: {err}") from err
+
+
+def _parse_redaction_selector(
+    raw: dict[str, Any], where: str
+) -> tuple[str, re.Pattern[str] | None, JsonPath | None]:
+    """Return the rule's selector kind and its compiled regex or JSONPath."""
+    if ("regex" in raw) == ("path" in raw):
+        raise ValueError(f"{where} must have exactly one of 'regex' or 'path'")
+    kind = "regex" if "regex" in raw else "path"
+    selector = raw[kind]
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError(f"{where}.{kind} must be a non-empty string")
+    if kind == "regex":
+        return kind, _compile_redaction_regex(selector, f"{where}.regex"), None
+    path = JsonPath(selector)
+    if not path.segments:
+        raise ValueError(f"{where}.path must not target the document root")
+    return kind, None, path
+
+
+def _parse_redaction_rule(raw: Any, where: str, default_salt: str) -> RedactionRule:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be an object")
+    kind, regex, path = _parse_redaction_selector(raw, where)
+
+    action = raw.get("action", "redact")
+    actions = REDACTION_ACTIONS[kind]
+    if action not in actions:
+        raise ValueError(f"{where}.action must be one of {actions} for {kind} rules")
+    unknown = set(raw) - {kind, "action", "log_group"} - REDACTION_ACTION_KEYS[action]
+    if unknown:
+        raise ValueError(f"{where} has unsupported keys {sorted(unknown)}")
+
+    replacement = raw.get("replacement", DEFAULT_REDACTION)
+    if not isinstance(replacement, str):
+        raise ValueError(f"{where}.replacement must be a string")
+    salt = raw.get("salt", default_salt)
+    if not isinstance(salt, str):
+        raise ValueError(f"{where}.salt must be a string")
+    log_group = raw.get("log_group", "")
+    if not isinstance(log_group, str):
+        raise ValueError(f"{where}.log_group must be a string")
+    log_group_regex = (
+        _compile_redaction_regex(log_group.strip(), f"{where}.log_group")
+        if log_group.strip()
+        else None
+    )
+
+    return RedactionRule(
+        action,
+        regex=regex,
+        path=path,
+        replacement=replacement,
+        salt=salt,
+        log_group_regex=log_group_regex,
+    )
+
+
+def parse_redaction_config(env: str, default_salt: str = "") -> list[RedactionRule]:
+    """Parse ``LOG_REDACTION_CONFIG``: a JSON array of redaction rules.
+
+    Each rule has exactly one selector:
+
+    - ``regex`` — a regex applied to the raw message text (JSON or not).
+      Actions: ``redact`` (default) or ``hash``.
+    - ``path`` — a JSONPath into a JSON-structured message (parsed from the
+      first ``{``). Actions: ``redact`` (default), ``hash`` or ``remove``.
+
+    ``redact`` replaces with ``replacement`` (default ``[REDACTED]``);
+    ``hash`` replaces with the hex SHA-256 of ``salt`` + the value, where
+    ``salt`` defaults to *default_salt* (``HASH_SALT``). An optional
+    ``log_group`` regex restricts a rule to matching log groups.
+
+    Invalid config raises ``ValueError`` so a broken redaction setup fails at
+    cold start instead of forwarding unredacted logs."""
+    stripped = env.strip()
+    if not stripped:
+        return []
+    try:
+        raw = json.loads(stripped)
+    except json.JSONDecodeError as err:
+        raise ValueError(f"LOG_REDACTION_CONFIG is not valid JSON: {err}") from err
+    if not isinstance(raw, list):
+        raise ValueError("LOG_REDACTION_CONFIG must be a JSON array")
+    return [
+        _parse_redaction_rule(entry, f"LOG_REDACTION_CONFIG[{index}]", default_salt)
+        for index, entry in enumerate(raw)
+    ]
+
+
+def load_redaction_config(
+    inline: str, file_path: str, default_salt: str = ""
+) -> list[RedactionRule]:
+    """Load rules from ``LOG_REDACTION_CONFIG`` (inline JSON) or
+    ``LOG_REDACTION_CONFIG_FILE`` (a JSON file in the package or a layer).
+    Lambda caps all environment variables at 4 KB, so larger configs need the
+    file. An unreadable file raises ``ValueError`` (fail closed)."""
+    path = file_path.strip()
+    if inline.strip() and path:
+        raise ValueError(
+            "Set only one of LOG_REDACTION_CONFIG and LOG_REDACTION_CONFIG_FILE"
+        )
+    if not path:
+        return parse_redaction_config(inline, default_salt)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            contents = fh.read()
+    except (OSError, UnicodeDecodeError) as err:
+        raise ValueError(f"LOG_REDACTION_CONFIG_FILE could not be read: {err}") from err
+    return parse_redaction_config(contents, default_salt)
+
+
+LOG_REDACTION_RULES: list[RedactionRule] = load_redaction_config(
+    LOG_REDACTION_CONFIG_ENV, LOG_REDACTION_CONFIG_FILE_ENV, HASH_SALT
+)
+
+
+def _redact_json_message(message: str, rules: list[RedactionRule]) -> str:
+    """Apply JSONPath rules to the JSON object starting at the first ``{``.
+
+    Messages that don't hold a JSON object are returned unchanged. When a rule
+    matches, the object is re-serialized as compact JSON (key order kept); the
+    text prefix and any trailing whitespace are preserved."""
+    brace = message.find("{")
+    if brace == -1:
+        return message
+    body = message[brace:]
+    document_text = body.rstrip(JSON_WHITESPACE)
+    try:
+        document = json.loads(document_text, parse_constant=_reject_json_constant)
+    except ValueError:
+        return message
+    if not isinstance(document, dict):
+        return message
+    changed = False
+    for rule in rules:
+        changed = rule.apply_path(document) or changed
+    if not changed:
+        return message
+    redacted = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+    return f"{message[:brace]}{redacted}{body[len(document_text) :]}"
+
+
+def redact_log_message(message: str, log_group: str = "") -> str:
+    """Apply ``LOG_REDACTION_CONFIG`` to one log message.
+
+    JSONPath rules run first (on the parsed JSON object), then regex rules run
+    in order on the resulting raw text."""
+    if not LOG_REDACTION_RULES:
+        return message
+    rules = [rule for rule in LOG_REDACTION_RULES if rule.matches_log_group(log_group)]
+    path_rules = [rule for rule in rules if rule.path is not None]
+    if path_rules:
+        message = _redact_json_message(message, path_rules)
+    for rule in rules:
+        if rule.regex is not None:
+            message = rule.apply_regex(message)
+    return message
+
 
 def _group_name_to_attr_key(name: str) -> str:
     """Convert a regex group name to an OTel attribute key.
@@ -656,15 +1046,18 @@ def _group_name_to_attr_key(name: str) -> str:
 def _extract_log_group_attributes(log_group: str) -> dict[str, str]:
     """Apply LOG_GROUP_REGEX to the log group name and return extracted attributes.
 
-    Named capture groups are converted to attribute keys via
-    :func:`_group_name_to_attr_key`.  Groups that did not participate in the
-    match (value ``None``) or captured an empty string are skipped."""
-    if LOG_GROUP_REGEX is None:
-        return {}
-    m = LOG_GROUP_REGEX.search(log_group)
-    if m is None:
-        return {}
-    return {_group_name_to_attr_key(k): v for k, v in m.groupdict().items() if v}
+    Patterns are tried in order and the first one that matches wins; later
+    patterns are not evaluated.  Named capture groups are converted to
+    attribute keys via :func:`_group_name_to_attr_key`.  Groups that did not
+    participate in the match (value ``None``) or captured an empty string are
+    skipped."""
+    for pattern in LOG_GROUP_REGEXES:
+        m = pattern.search(log_group)
+        if m is not None:
+            return {
+                _group_name_to_attr_key(k): v for k, v in m.groupdict().items() if v
+            }
+    return {}
 
 
 def _extract_log_line_regex_attributes(
@@ -868,15 +1261,15 @@ def _build_resource(
     automatically grouped by the originating log group in observability backends."""
     attrs = [
         common_pb2.KeyValue(
-            key="service.name",
+            key=SERVICE_NAME,
             value=common_pb2.AnyValue(string_value=log_group),
         ),
         common_pb2.KeyValue(
-            key="cloud.provider",
+            key=CLOUD_PROVIDER,
             value=common_pb2.AnyValue(string_value="aws"),
         ),
         common_pb2.KeyValue(
-            key="cloud.region",
+            key=CLOUD_REGION,
             value=common_pb2.AnyValue(string_value=region),
         ),
         common_pb2.KeyValue(
@@ -944,7 +1337,8 @@ def build_export_request(
     for ev in log_events:
         # CloudWatch timestamps are milliseconds; OTLP needs nanoseconds
         timestamp_ns = int(ev["timestamp"]) * 1_000_000
-        message: str = ev["message"]
+        # redact first so extracted attributes can't leak redacted values
+        message: str = redact_log_message(ev["message"], log_group)
         record = logs_pb2.LogRecord(
             time_unix_nano=timestamp_ns,
             observed_time_unix_nano=now_ns,
@@ -1073,6 +1467,10 @@ def send_to_otlp(
 
     try:
         export(request, timeout, selected_token)
+        if OTLP_LOG_BATCH_DETAILS:
+            _log_export_batch(
+                request, "http/protobuf" if OTLP_PROTOCOL == "http/protobuf" else "grpc"
+            )
         return True
     except grpc.RpcError as e:
         logger.error(f"gRPC error sending logs: {e.code()} - {e.details()}")
@@ -1099,29 +1497,41 @@ def _build_forwarder_metrics_request(
     records_failed: int,
     export_duration_ms: float,
 ) -> metrics_service_pb2.ExportMetricsServiceRequest:
-    """Build an OTLP metrics request with operational zs."""
+    """Build an OTLP metrics request with operational gauges.
+
+    Record-count gauges carry ``type=cwlogs``.
+    """
     now_ns = int(time.time() * 1e9)
 
     resource = resource_pb2.Resource(
         attributes=[
             common_pb2.KeyValue(
-                key="service.name",
+                key=SERVICE_NAME,
                 value=common_pb2.AnyValue(string_value=LAMBDA_FUNCTION_NAME),
             ),
             common_pb2.KeyValue(
-                key="cloud.provider",
+                key=CLOUD_PROVIDER,
                 value=common_pb2.AnyValue(string_value="aws"),
             ),
             common_pb2.KeyValue(
-                key="cloud.region",
+                key=CLOUD_REGION,
                 value=common_pb2.AnyValue(string_value=AWS_REGION),
             ),
         ]
     )
     _set_resource_attributes(resource)
 
-    def _int_dp(value: int) -> metrics_pb2.NumberDataPoint:
-        return metrics_pb2.NumberDataPoint(time_unix_nano=now_ns, as_int=value)
+    def _record_dp(value: int) -> metrics_pb2.NumberDataPoint:
+        return metrics_pb2.NumberDataPoint(
+            time_unix_nano=now_ns,
+            as_int=value,
+            attributes=[
+                common_pb2.KeyValue(
+                    key="type",
+                    value=common_pb2.AnyValue(string_value=RECORD_TYPE_CWLOGS),
+                )
+            ],
+        )
 
     def _double_dp(value: float) -> metrics_pb2.NumberDataPoint:
         return metrics_pb2.NumberDataPoint(time_unix_nano=now_ns, as_double=value)
@@ -1129,13 +1539,13 @@ def _build_forwarder_metrics_request(
     metrics = [
         metrics_pb2.Metric(
             name="forwarder.records.processed",
-            unit="{records}",
-            gauge=metrics_pb2.Gauge(data_points=[_int_dp(records_processed)]),
+            unit=RECORDS_UNIT,
+            gauge=metrics_pb2.Gauge(data_points=[_record_dp(records_processed)]),
         ),
         metrics_pb2.Metric(
             name="forwarder.records.failed",
-            unit="{records}",
-            gauge=metrics_pb2.Gauge(data_points=[_int_dp(records_failed)]),
+            unit=RECORDS_UNIT,
+            gauge=metrics_pb2.Gauge(data_points=[_record_dp(records_failed)]),
         ),
         metrics_pb2.Metric(
             name="forwarder.export.duration",
@@ -1246,6 +1656,70 @@ def sanitize_for_log(value: Any) -> str:
     return sanitized or "<invalid>"
 
 
+def _log_export_batch(
+    request: logs_service_pb2.ExportLogsServiceRequest, protocol: str
+) -> None:
+    groups: set[str] = set()
+    record_count = 0
+    for resource_logs in request.resource_logs:
+        for scope_logs in resource_logs.scope_logs:
+            record_count += len(scope_logs.log_records)
+        if resource_logs.scope_logs and resource_logs.scope_logs[0].log_records:
+            for attr in resource_logs.scope_logs[0].log_records[0].attributes:
+                if attr.key == "aws.cloudwatch.log_group":
+                    groups.add(attr.value.string_value)
+                    break
+    logger.info(
+        "OTLP log batch received a response protocol=%s group_count=%d "
+        "log_groups=%s log_records=%d resource_count=%d",
+        protocol,
+        len(groups),
+        [sanitize_for_log(group) for group in sorted(groups)],
+        record_count,
+        len(request.resource_logs),
+    )
+
+
+def _split_oversized_log_request(
+    request: logs_service_pb2.ExportLogsServiceRequest,
+) -> tuple[list[logs_service_pb2.ExportLogsServiceRequest], bool]:
+    if request.ByteSize() <= OTLP_MAX_BATCH_BYTES:
+        return [request], False
+
+    resource_logs = request.resource_logs[0]
+    scope_logs = resource_logs.scope_logs[0]
+
+    def empty_request() -> logs_service_pb2.ExportLogsServiceRequest:
+        return logs_service_pb2.ExportLogsServiceRequest(
+            resource_logs=[
+                logs_pb2.ResourceLogs(
+                    resource=resource_logs.resource,
+                    scope_logs=[logs_pb2.ScopeLogs(scope=scope_logs.scope)],
+                )
+            ]
+        )
+
+    chunks = []
+    current = empty_request()
+    oversized = False
+    for record in scope_logs.log_records:
+        records = current.resource_logs[0].scope_logs[0].log_records
+        records.append(record)
+        if current.ByteSize() <= OTLP_MAX_BATCH_BYTES:
+            continue
+        del records[-1]
+        if records:
+            chunks.append(current)
+        current = empty_request()
+        current.resource_logs[0].scope_logs[0].log_records.append(record)
+        if current.ByteSize() > OTLP_MAX_BATCH_BYTES:
+            oversized = True
+            current = empty_request()
+    if current.resource_logs[0].scope_logs[0].log_records:
+        chunks.append(current)
+    return chunks, oversized
+
+
 def _process_cw_logs_payload(payload: dict[str, Any], timeout: float) -> bool:
     """Process a single decoded CloudWatch Logs payload: build the OTLP request and send it.
 
@@ -1272,6 +1746,56 @@ def _process_cw_logs_payload(payload: dict[str, Any], timeout: float) -> bool:
     return success
 
 
+def _send_firehose_batch(
+    token: str,
+    batch: logs_service_pb2.ExportLogsServiceRequest,
+    contributors: set[int],
+    output_records: list[dict[str, str]],
+    context: Any,
+) -> None:
+    _rate_limiter.wait()
+    timeout = remaining_timeout(context)
+    if timeout <= 0:
+        logger.error("Lambda deadline too close, failing batch without sending")
+    if timeout <= 0 or not send_to_otlp(batch, timeout, token):
+        for contributor in contributors:
+            output_records[contributor]["result"] = "ProcessingFailed"
+
+
+def _enqueue_firehose_request(
+    token: str,
+    token_request: logs_service_pb2.ExportLogsServiceRequest,
+    index: int,
+    safe_record_id: str,
+    batches: dict[str, tuple[logs_service_pb2.ExportLogsServiceRequest, set[int]]],
+    output_records: list[dict[str, str]],
+    context: Any,
+) -> None:
+    chunks, oversized = _split_oversized_log_request(token_request)
+    if oversized:
+        logger.error(f"Log record exceeds OTLP_MAX_BATCH_BYTES for {safe_record_id}")
+        output_records[index]["result"] = "ProcessingFailed"
+    for chunk in chunks:
+        batch, contributors = batches.setdefault(
+            token, (logs_service_pb2.ExportLogsServiceRequest(), set())
+        )
+        batch.resource_logs.extend(chunk.resource_logs)
+        if batch.ByteSize() > OTLP_MAX_BATCH_BYTES:
+            del batch.resource_logs[-1]
+            _send_firehose_batch(token, batch, contributors, output_records, context)
+            batch = chunk
+            contributors = set()
+            batches[token] = (batch, contributors)
+        contributors.add(index)
+
+
+def _decompress_record(data: bytes) -> bytes:
+    """Gunzip Firehose record data, passing raw (uncompressed) JSON through."""
+    if data[:2] == b"\x1f\x8b":  # gzip magic bytes
+        return gzip.decompress(data)
+    return data
+
+
 def _handle_firehose(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Handle a Kinesis Firehose transform event.
 
@@ -1280,62 +1804,57 @@ def _handle_firehose(event: dict[str, Any], context: Any) -> dict[str, Any]:
     ``Dropped`` (so Firehose does not persist them to S3); failures are
     ``ProcessingFailed`` (landing in the S3 sink bucket for inspection)."""
     output_records: list[dict[str, str]] = []
-    records_processed = 0
-    records_failed = 0
+    batches: dict[str, tuple[logs_service_pb2.ExportLogsServiceRequest, set[int]]] = {}
     export_duration_ms = 0.0
 
     for record in event.get("records", []):
         record_id: str = record["recordId"]
         safe_record_id = sanitize_for_log(record_id)
+        index = len(output_records)
+        output_records.append(
+            {"recordId": record_id, "result": "Dropped", "data": record["data"]}
+        )
         try:
-            timeout = remaining_timeout(context)
-            if timeout <= 0:
+            if remaining_timeout(context) <= 0:
                 logger.error(
                     f"Lambda deadline too close, failing record {safe_record_id} without sending"
                 )
-                output_records.append(
-                    {
-                        "recordId": record_id,
-                        "result": "ProcessingFailed",
-                        "data": record["data"],
-                    }
-                )
-                records_processed += 1
-                records_failed += 1
+                output_records[index]["result"] = "ProcessingFailed"
                 continue
 
-            compressed = base64.b64decode(record["data"])
-            payload = json.loads(gzip.decompress(compressed))
+            data = base64.b64decode(record["data"])
+            payload = json.loads(_decompress_record(data))
+            if not isinstance(payload, dict) or not payload.get("messageType"):
+                raise ValueError("not a CloudWatch Logs payload")
             start = time.monotonic()
-            success = _process_cw_logs_payload(payload, timeout)
+            if payload.get("messageType") == "CONTROL_MESSAGE":
+                continue
+            request = build_export_request(payload, AWS_REGION)
+            for token, token_request in _split_request_by_auth_token(
+                request, payload["logGroup"]
+            ).items():
+                _enqueue_firehose_request(
+                    token,
+                    token_request,
+                    index,
+                    safe_record_id,
+                    batches,
+                    output_records,
+                    context,
+                )
             export_duration_ms += (time.monotonic() - start) * 1000
-
-            records_processed += 1
-            if not success:
-                records_failed += 1
-
-            output_records.append(
-                {
-                    "recordId": record_id,
-                    "result": "Dropped" if success else "ProcessingFailed",
-                    "data": record["data"],
-                }
-            )
         except Exception:
             logger.exception(f"Error processing record {safe_record_id}")
-            records_processed += 1
-            records_failed += 1
-            output_records.append(
-                {
-                    "recordId": record_id,
-                    "result": "ProcessingFailed",
-                    "data": record["data"],
-                }
-            )
+            output_records[index]["result"] = "ProcessingFailed"
+
+    start = time.monotonic()
+    for token, (batch, contributors) in batches.items():
+        _send_firehose_batch(token, batch, contributors, output_records, context)
+    export_duration_ms += (time.monotonic() - start) * 1000
 
     emit_forwarder_metrics(
-        records_processed,
-        records_failed,
+        len(output_records),
+        sum(record["result"] == "ProcessingFailed" for record in output_records),
         export_duration_ms,
         timeout=remaining_timeout(context),
     )

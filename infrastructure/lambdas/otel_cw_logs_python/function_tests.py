@@ -1,5 +1,6 @@
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 
-os.environ.setdefault("OTLP_AUTH_TOKEN", "test-default-token")
+os.environ.setdefault("OTLP_AUTH_TOKEN_SECRET_ID_MAP", '{"default":"test-secret"}')
+
+# The module resolves tokens from Secrets Manager at import time.
+with patch(
+    "boto3.client",
+    return_value=MagicMock(
+        get_secret_value=lambda SecretId: {"SecretString": "test-default-token"}
+    ),
+):
+    import otel_cw_logs_python.function  # noqa: F401
 
 
 def make_cw_logs_event(
@@ -238,106 +248,57 @@ def test_resource_attributes_empty_values_skipped(monkeypatch):
     assert resource_attrs["valid"] == "yes"
 
 
-def test_parse_auth_token_map_from_single_token():
-    """OTLP_AUTH_TOKEN is mapped to the default named token."""
-    from otel_cw_logs_python.function import _parse_auth_token_map
-
-    assert _parse_auth_token_map("sekret", "") == {"default": "sekret"}
-
-
-def test_parse_auth_token_map_mutually_exclusive_raises():
-    """OTLP_AUTH_TOKEN and OTLP_AUTH_TOKEN_MAP cannot be set together."""
-    from otel_cw_logs_python.function import _parse_auth_token_map
-
-    with pytest.raises(
-        ValueError, match="Set either OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP, not both"
-    ):
-        _parse_auth_token_map("sekret", '{"default":"another"}')
-
-
-def test_parse_auth_token_map_requires_default_when_mapped():
-    """OTLP_AUTH_TOKEN_MAP must include a non-empty default token."""
-    from otel_cw_logs_python.function import _parse_auth_token_map
-
-    with pytest.raises(
-        ValueError,
-        match="OTLP_AUTH_TOKEN_MAP must include a non-empty 'default' token",
-    ):
-        _parse_auth_token_map("", '{"pid":"token"}')
-
-
 def test_parse_auth_token_map_requires_configuration():
-    """A default auth token config is required at startup."""
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP is required at startup."""
     from otel_cw_logs_python.function import _parse_auth_token_map
 
-    with pytest.raises(ValueError, match="Set OTLP_AUTH_TOKEN or OTLP_AUTH_TOKEN_MAP"):
-        _parse_auth_token_map("", "")
+    with pytest.raises(ValueError, match="Set OTLP_AUTH_TOKEN_SECRET_ID_MAP"):
+        _parse_auth_token_map("")
 
 
-def test_secret_auth_token_is_cached(monkeypatch):
-    import otel_cw_logs_python.function as function
+def test_parse_auth_token_map_from_secret_ids():
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP values are fetched from Secrets Manager."""
+    from otel_cw_logs_python.function import _parse_auth_token_map
 
-    class SecretsManager:
-        calls = 0
+    client = MagicMock()
+    client.get_secret_value.side_effect = lambda SecretId: {
+        "SecretString": f"value-of-{SecretId}"
+    }
+    with patch("boto3.client", return_value=client) as make_client:
+        result = _parse_auth_token_map(
+            '{"default":"secret-a","pid":"arn:aws:secretsmanager:x:1:secret:b"}'
+        )
 
-        def get_secret_value(self, SecretId):
-            self.calls += 1
-            return {"SecretString": "runtime-token"}
-
-    client = SecretsManager()
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", client)
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    assert function._default_auth_token() == "runtime-token"
-    assert function._default_auth_token() == "runtime-token"
-    assert client.calls == 1
+    make_client.assert_called_once_with("secretsmanager")
+    assert result == {
+        "default": "value-of-secret-a",
+        "pid": "value-of-arn:aws:secretsmanager:x:1:secret:b",
+    }
 
 
-@pytest.mark.parametrize("secret_response", [{}, {"SecretString": None}, {"SecretString": "  "}])
-def test_secret_auth_token_rejects_missing_or_empty_value(monkeypatch, secret_response):
-    import otel_cw_logs_python.function as function
+def test_parse_auth_token_map_secret_ids_requires_default():
+    """Fetched tokens still need a non-empty default."""
+    from otel_cw_logs_python.function import _parse_auth_token_map
 
-    class SecretsManager:
-        def get_secret_value(self, SecretId):
-            return secret_response
-
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", SecretsManager())
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    with pytest.raises(ValueError, match="no non-empty SecretString"):
-        function._default_auth_token()
+    client = MagicMock()
+    client.get_secret_value.return_value = {"SecretString": "tok"}
+    with (
+        patch("boto3.client", return_value=client),
+        pytest.raises(ValueError, match="must include a 'default' secret"),
+    ):
+        _parse_auth_token_map('{"pid":"secret-a"}')
 
 
-def test_secret_auth_token_propagates_secrets_manager_error(monkeypatch):
-    import otel_cw_logs_python.function as function
+@pytest.mark.parametrize("env", ["[]", '{"default":1}'])
+def test_parse_auth_token_map_secret_ids_invalid_shape_raises(env):
+    """OTLP_AUTH_TOKEN_SECRET_ID_MAP must be a JSON object of strings."""
+    from otel_cw_logs_python.function import _parse_auth_token_map
 
-    class SecretsManager:
-        def get_secret_value(self, SecretId):
-            raise RuntimeError("Secrets Manager unavailable")
-
-    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {})
-    monkeypatch.setattr(
-        function,
-        "AUTH_TOKEN_SECRET_ARN_MAP",
-        {"default": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:otel-token-abcd"},
-    )
-    monkeypatch.setattr(function, "_secrets_manager_client", SecretsManager())
-    monkeypatch.setattr(function, "_secret_cache", {})
-
-    with pytest.raises(RuntimeError, match="Secrets Manager unavailable"):
-        function._default_auth_token()
+    with (
+        patch("boto3.client", return_value=MagicMock()),
+        pytest.raises(ValueError, match="OTLP_AUTH_TOKEN_SECRET_ID_MAP must"),
+    ):
+        _parse_auth_token_map(env)
 
 
 def test_resolve_auth_token_for_log_record_uses_log_group_selectors(monkeypatch):
@@ -426,7 +387,7 @@ def test_parse_attribute_auth_token_mappings():
 
 
 def test_validate_log_group_auth_token_mappings_rejects_unknown_token_names():
-    """All LOG_GROUP_AUTH_TOKEN_MAP values must exist in OTLP_AUTH_TOKEN_MAP."""
+    """All LOG_GROUP_AUTH_TOKEN_MAP values must exist in OTLP_AUTH_TOKEN_SECRET_ID_MAP."""
     from otel_cw_logs_python.function import (
         LogGroupAuthTokenMapping,
         LogGroupSelector,
@@ -1064,6 +1025,102 @@ def test_send_to_otlp_no_endpoint(monkeypatch):
     assert send_to_otlp(request) is False
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"), [("", False), ("false", False), ("true", True)]
+)
+def test_log_batch_details_config(value, expected):
+    from otel_cw_logs_python.function import _parse_log_batch_details
+
+    assert _parse_log_batch_details(value) is expected
+    with pytest.raises(ValueError, match="OTLP_LOG_BATCH_DETAILS"):
+        _parse_log_batch_details("TRUE")
+
+
+@pytest.mark.parametrize("protocol", ["grpc", "http/protobuf"])
+def test_firehose_batch_details(protocol, monkeypatch, caplog):
+    import otel_cw_logs_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", "http://collector")
+    monkeypatch.setattr(function, "OTLP_PROTOCOL", protocol)
+    monkeypatch.setattr(function, "OTLP_LOG_BATCH_DETAILS", True)
+    monkeypatch.setattr(function, "AUTH_TOKEN_MAP", {"default": "secret-token"})
+    monkeypatch.setattr(function, "LOG_GROUP_AUTH_TOKEN_MAPPINGS", [])
+    monkeypatch.setattr(function, "ATTRIBUTE_AUTH_TOKEN_MAPPINGS", [])
+    monkeypatch.setattr(
+        function, "emit_forwarder_metrics", lambda *args, **kwargs: None
+    )
+    export_name = "_export_http" if protocol == "http/protobuf" else "_export_grpc"
+    export = MagicMock()
+    monkeypatch.setattr(function, export_name, export)
+    event = {
+        "records": [
+            make_firehose_record(
+                record_id="r1", log_group="/first\n", messages=["secret-body"]
+            ),
+            make_firehose_record(
+                record_id="r2", log_group="/second", messages=["another"]
+            ),
+            make_firehose_record(
+                record_id="r3", log_group="/second", messages=["third"]
+            ),
+        ]
+    }
+
+    result = function.handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == ["Dropped"] * 3
+    export.assert_called_once()
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if "OTLP log batch received" in r.getMessage()
+    ]
+    assert len(messages) == 1
+    assert f"protocol={protocol}" in messages[0]
+    assert "group_count=2" in messages[0]
+    assert "log_groups=['/first', '/second']" in messages[0]
+    assert "log_records=3 resource_count=3" in messages[0]
+    assert "secret-body" not in messages[0]
+    assert "secret-token" not in messages[0]
+
+
+@pytest.mark.parametrize(("enabled", "fails"), [(False, False), (True, True)])
+def test_no_batch_details_for_disabled_or_failed_export(
+    enabled, fails, monkeypatch, caplog
+):
+    import otel_cw_logs_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", "http://collector")
+    monkeypatch.setattr(function, "OTLP_PROTOCOL", "grpc")
+    monkeypatch.setattr(function, "OTLP_LOG_BATCH_DETAILS", enabled)
+    monkeypatch.setattr(
+        function,
+        "_export_grpc",
+        MagicMock(side_effect=RuntimeError("failed") if fails else None),
+    )
+    request = function.build_export_request(
+        function.decode_cw_logs_event(make_cw_logs_event()), "eu-west-2"
+    )
+    assert function.send_to_otlp(request, auth_token="token") is not fails
+    assert "OTLP log batch received a response" not in caplog.text
+
+
+def test_batch_details_ignores_empty_resources_and_truncates_group(monkeypatch, caplog):
+    from opentelemetry.proto.logs.v1 import logs_pb2
+
+    import otel_cw_logs_python.function as function
+
+    request = function.build_export_request(
+        function.decode_cw_logs_event(make_cw_logs_event(log_group="/" + "a" * 150)),
+        "eu-west-2",
+    )
+    request.resource_logs.append(logs_pb2.ResourceLogs())
+    function._log_export_batch(request, "grpc")
+    assert f"log_groups=['/{'a' * 127}']" in caplog.text
+    assert "group_count=1" in caplog.text
+    assert "resource_count=2" in caplog.text
+
+
 def test_handler_exception_returns_error():
     """An unexpected exception in the handler returns an error response."""
     from otel_cw_logs_python.function import handler
@@ -1097,8 +1154,8 @@ def test_log_group_regex_extracts_service_name(monkeypatch):
 
     monkeypatch.setattr(
         function,
-        "LOG_GROUP_REGEX",
-        re.compile(r"^/aws/lambda/(?P<service__name>.+)$"),
+        "LOG_GROUP_REGEXES",
+        [re.compile(r"^/aws/lambda/(?P<service__name>.+)$")],
     )
 
     event = make_cw_logs_event(log_group="/aws/lambda/my-cool-service")
@@ -1121,10 +1178,12 @@ def test_log_group_regex_extracts_multiple_attributes(monkeypatch):
 
     monkeypatch.setattr(
         function,
-        "LOG_GROUP_REGEX",
-        re.compile(
-            r"^/(?P<deployment__environment__name>[^/]+)/(?P<service__name>.+)$"
-        ),
+        "LOG_GROUP_REGEXES",
+        [
+            re.compile(
+                r"^/(?P<deployment__environment__name>[^/]+)/(?P<service__name>.+)$"
+            )
+        ],
     )
 
     event = make_cw_logs_event(log_group="/prod/payment-api")
@@ -1146,8 +1205,8 @@ def test_log_group_regex_no_match_keeps_defaults(monkeypatch):
 
     monkeypatch.setattr(
         function,
-        "LOG_GROUP_REGEX",
-        re.compile(r"^/aws/lambda/(?P<service__name>.+)$"),
+        "LOG_GROUP_REGEXES",
+        [re.compile(r"^/aws/lambda/(?P<service__name>.+)$")],
     )
 
     event = make_cw_logs_event(log_group="/aws/ecs/some-task")
@@ -1169,10 +1228,12 @@ def test_log_group_regex_empty_capture_skipped(monkeypatch):
 
     monkeypatch.setattr(
         function,
-        "LOG_GROUP_REGEX",
-        re.compile(
-            r"^(?P<service__name>[^/]*)(?:/(?P<deployment__environment__name>.*))?$"
-        ),
+        "LOG_GROUP_REGEXES",
+        [
+            re.compile(
+                r"^(?P<service__name>[^/]*)(?:/(?P<deployment__environment__name>.*))?$"
+            )
+        ],
     )
 
     event = make_cw_logs_event(log_group="/something")
@@ -1205,8 +1266,8 @@ def test_log_group_regex_otel_resource_attrs_take_precedence(monkeypatch):
 
     monkeypatch.setattr(
         function,
-        "LOG_GROUP_REGEX",
-        re.compile(r"^/aws/lambda/(?P<service__name>.+)$"),
+        "LOG_GROUP_REGEXES",
+        [re.compile(r"^/aws/lambda/(?P<service__name>.+)$")],
     )
     monkeypatch.setattr(
         function,
@@ -1231,9 +1292,132 @@ def test_log_group_regex_none_when_unset(monkeypatch):
     import otel_cw_logs_python.function as function
     from otel_cw_logs_python.function import _extract_log_group_attributes
 
-    monkeypatch.setattr(function, "LOG_GROUP_REGEX", None)
+    monkeypatch.setattr(function, "LOG_GROUP_REGEXES", [])
 
     assert _extract_log_group_attributes("/aws/lambda/anything") == {}
+
+
+LAMBDA_APIGW_REGEXES = """[
+    "^/aws/lambda/(?P<service__name>[^/]+)/(?P<deployment__environment__name>[^/]+)/(?P<faas__name>[^/]+)",
+    "^/aws/apigateway/(?P<service__name>[^/]+)/(?P<deployment__environment__name>[^/]+)"
+]"""
+
+
+@pytest.mark.parametrize("env", ["", "   "])
+def test_parse_log_group_regexes_empty(env):
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    assert _parse_log_group_regexes(env) == []
+
+
+def test_parse_log_group_regexes_single_string():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    assert len(_parse_log_group_regexes(r"^/aws/lambda/(?P<service__name>.+)$")) == 1
+
+
+def test_parse_log_group_regexes_json_array():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    assert len(_parse_log_group_regexes(LAMBDA_APIGW_REGEXES)) == 2
+
+
+def test_parse_log_group_regexes_json_skips_blank_entries():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    regexes = _parse_log_group_regexes('["", "  ", "^/a/(?P<service__name>.+)"]')
+    assert len(regexes) == 1
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        r"[a-z]+-(?P<service__name>\w+)",  # not JSON at all
+        "[1, 2]",  # JSON, but not a string array
+        "[null]",
+    ],
+)
+def test_parse_log_group_regexes_non_string_array_is_single_regex(env):
+    """A value starting with '[' that is not a JSON string array is one regex."""
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    regexes = _parse_log_group_regexes(env)
+    assert len(regexes) == 1
+    assert regexes[0].pattern == env
+
+
+def test_parse_log_group_regexes_character_class_matches():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    regexes = _parse_log_group_regexes(r"[a-z]+-(?P<service__name>\w+)")
+    assert regexes[0].search("abc-svc") is not None
+
+
+def test_parse_log_group_regexes_invalid_single_regex():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    with pytest.raises(ValueError, match=r"invalid LOG_GROUP_REGEX\[0\]"):
+        _parse_log_group_regexes("(unclosed")
+
+
+def test_parse_log_group_regexes_invalid_regex_reports_index():
+    from otel_cw_logs_python.function import _parse_log_group_regexes
+
+    with pytest.raises(ValueError, match=r"invalid LOG_GROUP_REGEX\[1\]"):
+        _parse_log_group_regexes('["^/ok/(?P<service__name>.+)", "(unclosed"]')
+
+
+def test_log_group_regexes_lambda_and_apigateway(monkeypatch):
+    import otel_cw_logs_python.function as function
+    from otel_cw_logs_python.function import (
+        _extract_log_group_attributes,
+        _parse_log_group_regexes,
+    )
+
+    monkeypatch.setattr(
+        function, "LOG_GROUP_REGEXES", _parse_log_group_regexes(LAMBDA_APIGW_REGEXES)
+    )
+
+    lambda_attrs = _extract_log_group_attributes("/aws/lambda/flags-api/dev/get-flags")
+    assert lambda_attrs["service.name"] == "flags-api"
+    assert lambda_attrs["faas.name"] == "get-flags"
+
+    apigw_attrs = _extract_log_group_attributes("/aws/apigateway/flags-api/prod/public")
+    assert apigw_attrs["service.name"] == "flags-api"
+    assert apigw_attrs["deployment.environment.name"] == "prod"
+    assert "faas.name" not in apigw_attrs
+
+
+def test_log_group_regexes_first_match_wins(monkeypatch):
+    import otel_cw_logs_python.function as function
+    from otel_cw_logs_python.function import (
+        _extract_log_group_attributes,
+        _parse_log_group_regexes,
+    )
+
+    monkeypatch.setattr(
+        function,
+        "LOG_GROUP_REGEXES",
+        _parse_log_group_regexes(
+            '["^/aws/(?P<first__attr>[^/]+)", "^/aws/(?P<second__attr>[^/]+)"]'
+        ),
+    )
+
+    assert _extract_log_group_attributes("/aws/lambda") == {"first.attr": "lambda"}
+
+
+def test_log_group_regexes_no_match_returns_empty(monkeypatch):
+    import otel_cw_logs_python.function as function
+    from otel_cw_logs_python.function import (
+        _extract_log_group_attributes,
+        _parse_log_group_regexes,
+    )
+
+    monkeypatch.setattr(
+        function, "LOG_GROUP_REGEXES", _parse_log_group_regexes(LAMBDA_APIGW_REGEXES)
+    )
+
+    assert _extract_log_group_attributes("/aws/ecs/some-task") == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1848,6 +2032,7 @@ def make_firehose_record(
     messages: list[str] | None = None,
     message_type: str = "DATA_MESSAGE",
     record_id: str = "record-1",
+    compress: bool = True,
 ) -> dict[str, str]:
     """Build a single Firehose record containing a CW Logs payload."""
     if messages is None:
@@ -1869,8 +2054,10 @@ def make_firehose_record(
         ],
     }
 
-    compressed = gzip.compress(json.dumps(payload).encode())
-    encoded = base64.b64encode(compressed).decode()
+    body = json.dumps(payload).encode()
+    if compress:
+        body = gzip.compress(body)
+    encoded = base64.b64encode(body).decode()
     return {"recordId": record_id, "data": encoded}
 
 
@@ -1888,6 +2075,77 @@ def test_handler_routes_firehose_event():
     assert len(result["records"]) == 1
     assert result["records"][0]["result"] == "Dropped"
     assert result["records"][0]["recordId"] == "record-1"
+
+
+def test_firehose_handler_accepts_raw_json_and_gzip():
+    """Firehose records may be gzip-compressed or raw JSON."""
+    from otel_cw_logs_python.function import handler
+
+    event = {
+        "records": [
+            make_firehose_record(record_id="gz", messages=["zipped"]),
+            make_firehose_record(record_id="raw", messages=["plain"], compress=False),
+        ]
+    }
+
+    with patch("otel_cw_logs_python.function.send_to_otlp") as mock_send:
+        mock_send.return_value = True
+        result = handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == ["Dropped", "Dropped"]
+    request = mock_send.call_args.args[0]
+    assert [
+        sl.log_records[0].body.string_value
+        for rl in request.resource_logs
+        for sl in rl.scope_logs
+    ] == ["zipped", "plain"]
+
+
+def test_firehose_handler_rejects_non_cw_logs_json():
+    """JSON that is not a CloudWatch Logs payload (e.g. an SES event) fails."""
+    import otel_cw_logs_python.function as function
+
+    body = b'{"eventType":"Send","mail":{"timestamp":"2016-10-14T05:02:16Z"}}'
+    records = [
+        {"recordId": "ses", "data": base64.b64encode(body).decode()},
+        make_firehose_record(record_id="cw"),
+    ]
+    with (
+        patch.object(function, "send_to_otlp", return_value=True) as send,
+        patch.object(function, "emit_forwarder_metrics") as metrics,
+    ):
+        result = function.handler({"records": records}, None)
+
+    assert [r["result"] for r in result["records"]] == ["ProcessingFailed", "Dropped"]
+    send.assert_called_once()
+    assert metrics.call_args.args[:2] == (2, 1)
+
+
+def test_firehose_handler_requires_message_type():
+    """A CloudWatch-shaped payload without messageType is rejected."""
+    import otel_cw_logs_python.function as function
+
+    body = json.dumps(
+        {"owner": "1", "logGroup": "/aws/x", "logStream": "s", "logEvents": []}
+    ).encode()
+    event = {"records": [{"recordId": "x", "data": base64.b64encode(body).decode()}]}
+    with patch.object(function, "send_to_otlp") as send:
+        result = function.handler(event, None)
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    send.assert_not_called()
+
+
+def test_firehose_handler_invalid_raw_data_fails():
+    """Data that is neither gzip nor JSON is marked ProcessingFailed."""
+    from otel_cw_logs_python.function import handler
+
+    bad = {"recordId": "bad", "data": base64.b64encode(b"not json").decode()}
+
+    with patch("otel_cw_logs_python.function.send_to_otlp") as mock_send:
+        result = handler({"records": [bad]}, None)
+
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    mock_send.assert_not_called()
 
 
 def test_handler_routes_cw_logs_event():
@@ -1919,7 +2177,7 @@ def test_firehose_handler_send_failure():
 
 
 def test_firehose_handler_multiple_records():
-    """Multiple Firehose records are processed independently."""
+    """Multiple Firehose records share an export."""
     from otel_cw_logs_python.function import handler
 
     event = {
@@ -1931,13 +2189,115 @@ def test_firehose_handler_multiple_records():
     }
 
     with patch("otel_cw_logs_python.function.send_to_otlp") as mock_send:
-        mock_send.side_effect = [True, False, True]
+        mock_send.return_value = True
         result = handler(event, None)
 
-    assert len(result["records"]) == 3
-    assert result["records"][0]["result"] == "Dropped"
-    assert result["records"][1]["result"] == "ProcessingFailed"
-    assert result["records"][2]["result"] == "Dropped"
+    assert [r["result"] for r in result["records"]] == ["Dropped"] * 3
+    mock_send.assert_called_once()
+    request = mock_send.call_args.args[0]
+    assert [
+        sl.log_records[0].body.string_value
+        for rl in request.resource_logs
+        for sl in rl.scope_logs
+    ] == ["msg1", "msg2", "msg3"]
+
+
+def test_firehose_failed_batch_marks_all_contributors():
+    from otel_cw_logs_python.function import handler
+
+    event = {
+        "records": [
+            make_firehose_record(record_id="r1"),
+            make_firehose_record(record_id="r2"),
+        ]
+    }
+    with patch("otel_cw_logs_python.function.send_to_otlp", return_value=False):
+        result = handler(event, None)
+    assert [r["result"] for r in result["records"]] == ["ProcessingFailed"] * 2
+
+
+def test_firehose_batches_preserve_resources_and_token_failures(monkeypatch):
+    import otel_cw_logs_python.function as function
+
+    monkeypatch.setattr(
+        function, "AUTH_TOKEN_MAP", {"default": "default-token", "other": "other-token"}
+    )
+    monkeypatch.setattr(
+        function,
+        "LOG_GROUP_AUTH_TOKEN_MAPPINGS",
+        [
+            function.LogGroupAuthTokenMapping(
+                token_name="other",
+                selector=function.LogGroupSelector(re.compile("^/other")),
+            )
+        ],
+    )
+    event = {
+        "records": [
+            make_firehose_record(record_id="r1", log_group="/first"),
+            make_firehose_record(record_id="r2", log_group="/second"),
+            make_firehose_record(record_id="r3", log_group="/other"),
+        ]
+    }
+    with patch(
+        "otel_cw_logs_python.function.send_to_otlp",
+        side_effect=lambda request, timeout, token: token != "other-token",
+    ) as send:
+        result = function.handler(event, None)
+
+    assert [r["result"] for r in result["records"]] == [
+        "Dropped",
+        "Dropped",
+        "ProcessingFailed",
+    ]
+    assert send.call_count == 2
+    default_request = next(
+        call.args[0] for call in send.call_args_list if call.args[2] == "default-token"
+    )
+    assert [
+        next(
+            a.value.string_value
+            for a in rl.resource.attributes
+            if a.key == "service.name"
+        )
+        for rl in default_request.resource_logs
+    ] == ["/first", "/second"]
+
+
+def test_firehose_splits_large_requests_and_tracks_failures(monkeypatch):
+    import otel_cw_logs_python.function as function
+
+    event = {
+        "records": [
+            make_firehose_record(record_id="r1", messages=["a" * 100, "b" * 100])
+        ]
+    }
+    payload = json.loads(gzip.decompress(base64.b64decode(event["records"][0]["data"])))
+    request = function.build_export_request(payload, function.AWS_REGION)
+    single = function.build_export_request(
+        {**payload, "logEvents": payload["logEvents"][:1]}, function.AWS_REGION
+    )
+    monkeypatch.setattr(function, "OTLP_MAX_BATCH_BYTES", single.ByteSize())
+    assert request.ByteSize() > single.ByteSize()
+    with patch(
+        "otel_cw_logs_python.function.send_to_otlp", side_effect=[True, False]
+    ) as send:
+        result = function.handler(event, None)
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    assert send.call_count == 2
+    assert all(
+        call.args[0].ByteSize() <= single.ByteSize() for call in send.call_args_list
+    )
+
+
+def test_firehose_oversized_log_fails_without_sending(monkeypatch):
+    import otel_cw_logs_python.function as function
+
+    monkeypatch.setattr(function, "OTLP_MAX_BATCH_BYTES", 1)
+    with patch("otel_cw_logs_python.function.send_to_otlp") as send:
+        result = function.handler({"records": [make_firehose_record()]}, None)
+    assert result["records"][0]["result"] == "ProcessingFailed"
+    send.assert_not_called()
 
 
 def test_firehose_handler_control_message():
@@ -1950,10 +2310,14 @@ def test_firehose_handler_control_message():
         ]
     }
 
-    with patch("otel_cw_logs_python.function.send_to_otlp") as mock_send:
+    with (
+        patch("otel_cw_logs_python.function.send_to_otlp") as mock_send,
+        patch("otel_cw_logs_python.function.emit_forwarder_metrics") as metrics,
+    ):
         result = handler(event, None)
 
     assert result["records"][0]["result"] == "Dropped"
+    assert metrics.call_args.args[:2] == (1, 0)
     mock_send.assert_not_called()
 
 
@@ -1965,10 +2329,14 @@ def test_firehose_handler_deadline_close(caplog):
     record_id = "deadline-1\r\nforged log entry"
     event = {"records": [make_firehose_record(record_id=record_id)]}
 
-    with patch("otel_cw_logs_python.function.send_to_otlp") as mock_send:
+    with (
+        patch("otel_cw_logs_python.function.send_to_otlp") as mock_send,
+        patch("otel_cw_logs_python.function.emit_forwarder_metrics") as metrics,
+    ):
         result = handler(event, context)
 
     assert result["records"][0]["result"] == "ProcessingFailed"
+    assert metrics.call_args.args[:2] == (1, 1)
     assert result["records"][0]["recordId"] == record_id
     assert "deadline-1forgedlogentry" in caplog.text
     assert "forged log entry" not in caplog.text
@@ -2017,6 +2385,14 @@ def test_build_forwarder_metrics_request():
     by_name = {m.name: m for m in sm.metrics}
     assert by_name["forwarder.records.processed"].gauge.data_points[0].as_int == 5
     assert by_name["forwarder.records.failed"].gauge.data_points[0].as_int == 1
+    for name, expected in [
+        ("forwarder.records.processed", {"cwlogs": 5}),
+        ("forwarder.records.failed", {"cwlogs": 1}),
+    ]:
+        assert {
+            point.attributes[0].value.string_value: point.as_int
+            for point in by_name[name].gauge.data_points
+        } == expected
     assert by_name["forwarder.export.duration"].gauge.data_points[
         0
     ].as_double == pytest.approx(123.45)
@@ -2114,13 +2490,13 @@ def test_firehose_handler_emits_forwarder_metrics():
         patch("otel_cw_logs_python.function.send_to_otlp") as mock_send,
         patch("otel_cw_logs_python.function.emit_forwarder_metrics") as mock_emit,
     ):
-        mock_send.side_effect = [True, False]
+        mock_send.return_value = False
         handler(event, None)
 
         mock_emit.assert_called_once()
         args = mock_emit.call_args
         assert args[0][0] == 2  # records_processed
-        assert args[0][1] == 1  # records_failed
+        assert args[0][1] == 2  # records_failed
 
 
 # ---------------------------------------------------------------------------
@@ -2337,8 +2713,8 @@ def test_handler_rate_limiter_not_called_for_control_message(monkeypatch):
     mock_send.assert_not_called()
 
 
-def test_firehose_handler_rate_limiter_called_per_record(monkeypatch):
-    """The Firehose handler calls the rate limiter once per data record."""
+def test_firehose_handler_rate_limiter_called_per_batch(monkeypatch):
+    """The Firehose handler calls the rate limiter once per export."""
     import otel_cw_logs_python.function as function
     from otel_cw_logs_python.function import RateLimiter, handler
 
@@ -2358,4 +2734,366 @@ def test_firehose_handler_rate_limiter_called_per_record(monkeypatch):
         mock_send.return_value = True
         handler(event, None)
 
-    assert mock_limiter.wait.call_count == 3
+    assert mock_limiter.wait.call_count == 1
+
+
+def test_export_grpc_accepts_gzip_response(monkeypatch):
+    """A gzip-compressed gRPC response, as grpc-go servers such as Alloy send
+    for a gzipped request, is decoded rather than failing the export."""
+    from concurrent import futures
+
+    import grpc
+    from opentelemetry.proto.collector.logs.v1 import logs_service_pb2_grpc
+
+    import otel_cw_logs_python.function as function
+
+    class GzipLogsServicer(logs_service_pb2_grpc.LogsServiceServicer):
+        def Export(self, request, context):
+            context.set_compression(grpc.Compression.Gzip)
+            # gRPC core sends a message uncompressed when gzip would not
+            # shrink it, so the response must be large enough to compress
+            return logs_service_pb2.ExportLogsServiceResponse(
+                partial_success=logs_service_pb2.ExportLogsPartialSuccess(
+                    error_message="x" * 4096
+                )
+            )
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+    logs_service_pb2_grpc.add_LogsServiceServicer_to_server(GzipLogsServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setattr(function, "OTLP_ENDPOINT", f"grpc://127.0.0.1:{port}")
+    monkeypatch.setattr(function, "_channel", None)
+    monkeypatch.setattr(function, "_stub", None)
+    try:
+        function._export_grpc(
+            logs_service_pb2.ExportLogsServiceRequest(), timeout=5, auth_token="t"
+        )
+    finally:
+        if function._channel is not None:
+            function._channel.close()
+        server.stop(None)
+
+
+# ---------------------------------------------------------------------------
+# LOG_REDACTION_CONFIG / HASH_SALT tests
+# ---------------------------------------------------------------------------
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _redact(config: Any, message: str, log_group: str = "/aws/lambda/app", salt=""):
+    """Parse *config* and redact *message* with it."""
+    from otel_cw_logs_python import function
+
+    rules = function.parse_redaction_config(json.dumps(config), salt)
+    with patch.object(function, "LOG_REDACTION_RULES", rules):
+        return function.redact_log_message(message, log_group)
+
+
+@pytest.mark.parametrize("env", ["", "  "])
+def test_parse_redaction_config_empty(env):
+    from otel_cw_logs_python.function import parse_redaction_config
+
+    assert parse_redaction_config(env) == []
+
+
+def test_redaction_disabled_returns_message_unchanged():
+    from otel_cw_logs_python.function import redact_log_message
+
+    assert redact_log_message('{"a": 1}', "/aws/lambda/app") == '{"a": 1}'
+
+
+def test_regex_redaction_replaces_whole_match():
+    config = [{"regex": "[0-9]{3}-[0-9]{3}-[0-9]{4}"}]
+    assert (
+        _redact(config, "call 555-123-4567 or 555-987-6543")
+        == "call [REDACTED] or [REDACTED]"
+    )
+
+
+def test_regex_redaction_custom_replacement():
+    config = [{"regex": "secret", "action": "redact", "replacement": "***"}]
+    assert _redact(config, "a secret and a secret") == "a *** and a ***"
+
+
+def test_regex_redaction_replaces_only_capture_groups():
+    config = [{"regex": "secret=([^ ]+)"}]
+    assert (
+        _redact(config, "user=bob secret=hunter2 ok") == "user=bob secret=[REDACTED] ok"
+    )
+
+
+def test_regex_redaction_skips_non_participating_and_nested_groups():
+    config = [{"regex": "(a(b))|(c)"}]
+    assert _redact(config, "ab c") == "[REDACTED] [REDACTED]"
+
+
+def test_regex_redaction_skips_empty_spans():
+    config = [{"regex": "x*"}, {"regex": "k=()"}]
+    assert _redact(config, "axxb k=") == "a[REDACTED]b k="
+
+
+def test_regex_redaction_applies_to_raw_json_text():
+    config = [{"regex": '"api_key":"([^"]*)"'}]
+    message = '{"api_key":"abc","n":1}'
+    assert _redact(config, message) == '{"api_key":"[REDACTED]","n":1}'
+
+
+def test_regex_hash_uses_salt():
+    config = [{"regex": "id=([0-9]+)", "action": "hash", "salt": "s"}]
+    assert _redact(config, "id=42") == f"id={_sha256('s42')}"
+
+
+def test_regex_hash_defaults_to_hash_salt():
+    config = [{"regex": "id=([0-9]+)", "action": "hash"}]
+    assert _redact(config, "id=42", salt="env") == f"id={_sha256('env42')}"
+
+
+def test_explicit_empty_salt_overrides_hash_salt():
+    config = [{"regex": "id=([0-9]+)", "action": "hash", "salt": ""}]
+    assert _redact(config, "id=42", salt="env") == f"id={_sha256('42')}"
+
+
+def test_path_redaction_redacts_hashes_and_removes():
+    config = [
+        {"path": "$.user.email"},
+        {"path": "user.id", "action": "hash", "salt": "s"},
+        {"path": "$.headers.authorization", "action": "remove"},
+    ]
+    message = json.dumps(
+        {
+            "msg": "login",
+            "user": {"email": "a@b.c", "id": 7},
+            "headers": {"authorization": "Bearer x", "accept": "*/*"},
+        }
+    )
+    expected = (
+        '{"msg":"login","user":{"email":"[REDACTED]","id":"'
+        + _sha256("s7")
+        + '"},"headers":{"accept":"*/*"}}'
+    )
+    assert _redact(config, message) == expected
+
+
+def test_path_hash_of_object_uses_sorted_compact_json():
+    config = [{"path": "$.o", "action": "hash"}]
+    message = '{"o": {"b": 1, "a": [true, null]}}'
+    assert _redact(config, message) == (
+        '{"o":"' + _sha256('{"a":[true,null],"b":1}') + '"}'
+    )
+
+
+def test_path_redaction_wildcards_and_indexes():
+    config = [
+        {"path": "$.items[*].card", "replacement": "X"},
+        {"path": "$.tags[-1]", "action": "remove"},
+        {"path": "$['dotted.key']"},
+    ]
+    message = (
+        '{"items":[{"card":"1"},{"card":"2"},{"other":3}],'
+        '"tags":["a","b"],"dotted.key":"v"}'
+    )
+    assert _redact(config, message) == (
+        '{"items":[{"card":"X"},{"card":"X"},{"other":3}],'
+        '"tags":["a"],"dotted.key":"[REDACTED]"}'
+    )
+
+
+def test_path_removal_of_wildcard_list_items():
+    config = [{"path": "$.a[*]", "action": "remove"}]
+    assert _redact(config, '{"a":[1,2,3],"b":2}') == '{"a":[],"b":2}'
+
+
+def test_path_redaction_keeps_prefix_and_trailing_whitespace():
+    config = [{"path": "$.secret"}]
+    message = '2024-01-01T00:00:00Z INFO {"secret": "p", "ü": 1.5e3}\n'
+    assert _redact(config, message) == (
+        '2024-01-01T00:00:00Z INFO {"secret":"[REDACTED]","ü":1500.0}\n'
+    )
+
+
+def test_path_redaction_preserves_big_ints_and_floats():
+    config = [{"path": "$.x"}]
+    message = '{"x":1,"big":123456789012345678901234567890,"f":1E-7,"g":2.50}'
+    assert _redact(config, message) == (
+        '{"x":"[REDACTED]","big":123456789012345678901234567890,"f":1e-07,"g":2.5}'
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "plain text line",
+        '{"other": 1}',
+        'prefix {"secret": 1} trailing text',
+        '{"secret": NaN}',
+        '["secret"]',
+        '{"a": [1, 2]}',
+    ],
+)
+def test_path_redaction_leaves_unmatched_or_unparseable_messages(message):
+    config = [{"path": "$.secret"}, {"path": "$.a.b"}]
+    assert _redact(config, message) == message
+
+
+def test_path_rules_run_before_regex_rules():
+    config = [
+        {"regex": "[0-9]+", "replacement": "N"},
+        {"path": "$.id", "replacement": "id-0"},
+    ]
+    assert _redact(config, '{"id": 5, "n": 6}') == '{"id":"id-N","n":N}'
+
+
+def test_redaction_log_group_filter():
+    config = [
+        {"regex": "secret", "log_group": "^/aws/lambda/"},
+        {"path": "$.k", "log_group": "payments"},
+    ]
+    message = '{"k": "secret"}'
+    assert _redact(config, message, "/aws/lambda/app") == '{"k": "[REDACTED]"}'
+    assert _redact(config, message, "/ecs/payments") == '{"k":"[REDACTED]"}'
+    assert _redact(config, message, "/ecs/other") == message
+
+
+@pytest.mark.parametrize(
+    ("config", "error"),
+    [
+        ("{not json", "LOG_REDACTION_CONFIG is not valid JSON"),
+        ({"regex": "x"}, "LOG_REDACTION_CONFIG must be a JSON array"),
+        (["x"], r"LOG_REDACTION_CONFIG\[0\] must be an object"),
+        ([{}], "must have exactly one of 'regex' or 'path'"),
+        ([{"regex": "a", "path": "b"}], "must have exactly one of 'regex' or 'path'"),
+        ([{"regex": 1}], r"\[0\].regex must be a non-empty string"),
+        ([{"path": " "}], r"\[0\].path must be a non-empty string"),
+        ([{"regex": "("}], r"\[0\].regex is invalid"),
+        ([{"path": "$"}], "path must not target the document root"),
+        ([{"path": "$..a"}], "recursive descent is not supported"),
+        ([{"path": "$.a[x]"}], "Invalid JSONPath"),
+        (
+            [{"regex": "a", "action": "remove"}],
+            r"action must be one of \['hash', 'redact'\] for regex rules",
+        ),
+        (
+            [{"path": "a", "action": "set"}],
+            r"action must be one of \['hash', 'redact', 'remove'\] for path rules",
+        ),
+        ([{"regex": "a", "salt": "s"}], r"has unsupported keys \['salt'\]"),
+        (
+            [{"path": "a", "action": "remove", "replacement": "x"}],
+            r"has unsupported keys \['replacement'\]",
+        ),
+        ([{"regex": "a", "replacement": 1}], "replacement must be a string"),
+        ([{"regex": "a", "action": "hash", "salt": 1}], "salt must be a string"),
+        ([{"regex": "a", "log_group": 1}], "log_group must be a string"),
+        ([{"regex": "a", "log_group": "("}], "log_group is invalid"),
+    ],
+)
+def test_parse_redaction_config_rejects_invalid_config(config, error):
+    from otel_cw_logs_python.function import parse_redaction_config
+
+    env = config if isinstance(config, str) else json.dumps(config)
+    with pytest.raises(ValueError, match=error):
+        parse_redaction_config(env)
+
+
+def test_load_redaction_config_reads_file(tmp_path):
+    from otel_cw_logs_python.function import load_redaction_config
+
+    config_file = tmp_path / "redaction.json"
+    config_file.write_text(
+        json.dumps([{"regex": "x", "action": "hash"}]), encoding="utf-8"
+    )
+    rules = load_redaction_config("", f" {config_file} ", "env")
+    assert len(rules) == 1
+    # salted with the default
+    assert rules[0].apply_regex("x") == hashlib.sha256(b"envx").hexdigest()
+    assert load_redaction_config(" ", "", "") == []
+
+
+def test_load_redaction_config_inline():
+    from otel_cw_logs_python.function import load_redaction_config
+
+    assert len(load_redaction_config('[{"regex": "x"}]', " ")) == 1
+
+
+def test_load_redaction_config_rejects_both_sources(tmp_path):
+    from otel_cw_logs_python.function import load_redaction_config
+
+    with pytest.raises(ValueError, match="Set only one of LOG_REDACTION_CONFIG"):
+        load_redaction_config("[]", str(tmp_path / "redaction.json"))
+
+
+def test_load_redaction_config_rejects_unreadable_file(tmp_path):
+    from otel_cw_logs_python.function import load_redaction_config
+
+    with pytest.raises(ValueError, match="LOG_REDACTION_CONFIG_FILE could not be read"):
+        load_redaction_config("", str(tmp_path / "missing.json"))
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"\xff\xfe")
+    with pytest.raises(ValueError, match="LOG_REDACTION_CONFIG_FILE could not be read"):
+        load_redaction_config("", str(bad))
+
+
+def test_load_redaction_config_rejects_invalid_file_contents(tmp_path):
+    from otel_cw_logs_python.function import load_redaction_config
+
+    config_file = tmp_path / "redaction.json"
+    config_file.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON array"):
+        load_redaction_config("", str(config_file))
+
+
+def test_build_export_request_redacts_body_before_attribute_extraction(monkeypatch):
+    """Extracted attributes come from the redacted message, so redacted
+    values can't leak through LOG_LINE_REGEX / LOG_LINE_JSON_PATHS."""
+    import otel_cw_logs_python.function as function
+    from otel_cw_logs_python.function import build_export_request, decode_cw_logs_event
+
+    monkeypatch.setattr(
+        function,
+        "LOG_REDACTION_RULES",
+        function.parse_redaction_config(
+            json.dumps([{"path": "$.email"}, {"regex": "api_key=([a-z]+)"}])
+        ),
+    )
+    monkeypatch.setattr(
+        function,
+        "LOG_LINE_REGEX_MAPPINGS",
+        function._parse_regex_mappings(r"api_key=(?P<auth__token>\S+)"),
+    )
+    monkeypatch.setattr(function, "LOG_LINE_JSON_PATHS", _jp("user.email", "email"))
+
+    msg = '{"email": "a@b.c", "note": "api_key=abc"}'
+    payload = decode_cw_logs_event(make_cw_logs_event(messages=[msg]))
+    request = build_export_request(payload, "eu-west-2")
+
+    record = request.resource_logs[0].scope_logs[0].log_records[0]
+    assert record.body.string_value == (
+        '{"email":"[REDACTED]","note":"api_key=[REDACTED]"}'
+    )
+    attrs = _log_record_attrs(request)
+    assert attrs["user.email"] == "[REDACTED]"
+    assert attrs["auth.token"] == '[REDACTED]"}'
+
+
+ESCAPES_JSON = r'"é\u0001\"\\\n\r\t\b\f😀\u007f"'
+FLOATS_JSON = "[1e16,1e-5,0.0001,-0.0,-1.5,1e300,123.456,1e22]"
+
+
+def test_path_redaction_serializes_escapes_and_floats_like_python():
+    """Shared vector for the Go / Rust ports' JSON re-serialization."""
+    message = (
+        f'{{"x":1,"o":{{"s":{ESCAPES_JSON},"f":{FLOATS_JSON}}},'
+        f'"s":{ESCAPES_JSON},"f":{FLOATS_JSON}}}'
+    )
+    config = [{"path": "$.x"}, {"path": "$.o", "action": "hash"}]
+    assert _redact(config, message) == (
+        '{"x":"[REDACTED]",'
+        '"o":"cfef2b11cbaa1b76f8612cf3d3c0c138319b1f3985b79946d840e32f8022abce",'
+        r'"s":"é\u0001\"\\\n\r\t\b\f😀'
+        "\x7f"
+        '","f":[1e+16,1e-05,0.0001,-0.0,-1.5,1e+300,123.456,1e+22]}'
+    )
