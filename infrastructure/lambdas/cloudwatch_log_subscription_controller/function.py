@@ -23,6 +23,7 @@ DESTINATION_ARN = os.environ.get("DESTINATION_ARN", "")
 SUBSCRIPTION_ROLE_ARN = os.environ.get("SUBSCRIPTION_ROLE_ARN", "")
 FILTER_NAME = os.environ.get("FILTER_NAME", "")
 FILTER_PATTERN = os.environ.get("FILTER_PATTERN", "")
+EXCLUDE_LOG_GROUP_NAMES = frozenset(json.loads(os.environ.get("EXCLUDE_LOG_GROUP_NAMES", "[]")))
 _logs_client = None
 
 
@@ -34,6 +35,8 @@ def _client():
 
 
 def _matching_log_group(name: str) -> bool:
+    if name in EXCLUDE_LOG_GROUP_NAMES:
+        return False
     matching_prefixes = [prefix for prefix in LOG_GROUP_PREFIXES if name.startswith(prefix)]
     if not matching_prefixes:
         return False

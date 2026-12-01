@@ -37,6 +37,19 @@ def test_matching_new_group_gets_subscription(function):
     )
 
 
+def test_explicitly_excluded_group_is_never_subscribed(function, monkeypatch):
+    module, client = function
+    monkeypatch.setattr(module, "EXCLUDE_LOG_GROUP_NAMES", frozenset({"/aws/lambda/app-forwarder"}))
+
+    result = module.handler(
+        {"detail": {"requestParameters": {"logGroupName": "/aws/lambda/app-forwarder"}}},
+        None,
+    )
+
+    assert result == {"subscribed": False}
+    client.put_subscription_filter.assert_not_called()
+
+
 def test_longest_prefix_selects_filter_pattern(function, monkeypatch):
     module, client = function
     client.describe_subscription_filters.return_value = {"subscriptionFilters": []}
