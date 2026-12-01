@@ -2,6 +2,17 @@
 # Delivery destination and processing
 ################################################################
 
+variable "kms_key_arn" {
+  description = "Optional customer-managed KMS key ARN for server-side encryption of data held in the stream. Callers that write to the stream (for example the CloudWatch Logs subscription role) then also need kms:GenerateDataKey and kms:Decrypt on the key."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.kms_key_arn == null || can(regex("^arn:[^:]+:kms:[^:]+:[0-9]{12}:key/.+$", var.kms_key_arn))
+    error_message = "kms_key_arn must be a KMS key ARN (not an alias)."
+  }
+}
+
 variable "bucket_arn" {
   description = "ARN of the pre-created private S3 bucket used for Firehose backup and failed records."
   type        = string
@@ -93,13 +104,13 @@ variable "compression_format" {
 ################################################################
 
 variable "lambda_buffer_size_mb" {
-  description = "Buffer size for each Lambda transform invocation in MiB."
+  description = "Buffer size for each Lambda transform invocation in MiB. Smaller buffers leave headroom under Lambda's 6 MB invocation payload limit when records expand after processing. The Firehose service default is 1."
   type        = number
-  default     = 3
+  default     = 1
 
   validation {
-    condition     = var.lambda_buffer_size_mb >= 1 && var.lambda_buffer_size_mb <= 6
-    error_message = "lambda_buffer_size_mb must be between 1 and 6."
+    condition     = var.lambda_buffer_size_mb >= 0.2 && var.lambda_buffer_size_mb <= 6
+    error_message = "lambda_buffer_size_mb must be between 0.2 and 6."
   }
 }
 

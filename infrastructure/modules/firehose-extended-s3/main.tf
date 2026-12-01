@@ -12,6 +12,16 @@ resource "aws_kinesis_firehose_delivery_stream" "this" {
   name        = coalesce(var.delivery_stream_name, module.this.id)
   destination = "extended_s3"
 
+  dynamic "server_side_encryption" {
+    for_each = var.kms_key_arn == null ? [] : [var.kms_key_arn]
+
+    content {
+      enabled  = true
+      key_type = "CUSTOMER_MANAGED_CMK"
+      key_arn  = server_side_encryption.value
+    }
+  }
+
   extended_s3_configuration {
     role_arn            = var.role_arn
     bucket_arn          = var.bucket_arn
@@ -33,7 +43,7 @@ resource "aws_kinesis_firehose_delivery_stream" "this" {
         }
 
         dynamic "parameters" {
-          for_each = var.lambda_buffer_size_mb == 3 ? [] : [var.lambda_buffer_size_mb]
+          for_each = var.lambda_buffer_size_mb == 1 ? [] : [var.lambda_buffer_size_mb]
 
           content {
             parameter_name  = "BufferSizeInMBs"
