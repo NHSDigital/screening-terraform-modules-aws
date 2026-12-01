@@ -115,7 +115,6 @@ module "future_log_groups" {
 | Name | Source | Version |
 | ---- | ------ | ------- |
 | <a name="module_controller"></a> [controller](#module\_controller) | ../lambda | n/a |
-| <a name="module_controller_logs"></a> [controller\_logs](#module\_controller\_logs) | ../cloudwatch-logs | n/a |
 | <a name="module_eventbridge"></a> [eventbridge](#module\_eventbridge) | ../eventbridge | n/a |
 | <a name="module_this"></a> [this](#module\_this) | ../tags | n/a |
 
@@ -145,6 +144,8 @@ module "future_log_groups" {
 | <a name="input_destination_arn"></a> [destination\_arn](#input\_destination\_arn) | ARN of the same-account Firehose delivery stream. | `string` | n/a | yes |
 | <a name="input_enabled"></a> [enabled](#input\_enabled) | Set to false to prevent the module from creating any resources | `bool` | `null` | no |
 | <a name="input_environment"></a> [environment](#input\_environment) | ID element. Usually used to indicate role, e.g. 'prd', 'dev', 'test', 'preprod', 'prod', 'uat' | `string` | `null` | no |
+| <a name="input_exclude_log_group_names"></a> [exclude\_log\_group\_names](#input\_exclude\_log\_group\_names) | Exact log group names that are never subscribed, for example the forwarder's own log group. The controller's own log group is always excluded. | `list(string)` | `[]` | no |
+| <a name="input_filter_name"></a> [filter\_name](#input\_filter\_name) | Optional subscription filter name. When null, module.this.id is used. Set it to the name used by the module that subscribes existing groups, so a group is never subscribed twice. | `string` | `null` | no |
 | <a name="input_filter_pattern"></a> [filter\_pattern](#input\_filter\_pattern) | CloudWatch Logs filter pattern for matching newly created groups. | `string` | `""` | no |
 | <a name="input_id_length_limit"></a> [id\_length\_limit](#input\_id\_length\_limit) | Limit `id` to this many characters (minimum 6).<br/>Set to `0` for unlimited length.<br/>Set to `null` for keep the existing setting, which defaults to `0`.<br/>Does not affect `id_full`. | `number` | `null` | no |
 | <a name="input_kms_key_id"></a> [kms\_key\_id](#input\_kms\_key\_id) | Optional KMS key ARN for the controller Lambda log group. | `string` | `null` | no |
@@ -179,6 +180,7 @@ module "future_log_groups" {
 | Name | Description |
 | ---- | ----------- |
 | <a name="output_controller_function_arn"></a> [controller\_function\_arn](#output\_controller\_function\_arn) | ARN of the Lambda function that enrols future matching log groups. |
+| <a name="output_controller_log_group_name"></a> [controller\_log\_group\_name](#output\_controller\_log\_group\_name) | Name of the controller Lambda's log group. |
 | <a name="output_event_rule_arn"></a> [event\_rule\_arn](#output\_event\_rule\_arn) | ARN of the EventBridge rule that receives CreateLogGroup API events. |
 <!-- END_TF_DOCS -->
 <!-- markdownlint-restore -->

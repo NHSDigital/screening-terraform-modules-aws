@@ -59,6 +59,18 @@ variable "filter_pattern" {
   default     = ""
 }
 
+variable "filter_name" {
+  description = "Optional subscription filter name. When null, module.this.id is used. Set it to the name used by the module that subscribes existing groups, so a group is never subscribed twice."
+  type        = string
+  default     = null
+}
+
+variable "exclude_log_group_names" {
+  description = "Exact log group names that are never subscribed, for example the forwarder's own log group. The controller's own log group is always excluded."
+  type        = list(string)
+  default     = []
+}
+
 variable "dead_letter_queue_arn" {
   description = "ARN of an SQS queue used as the EventBridge target dead-letter queue."
   type        = string
