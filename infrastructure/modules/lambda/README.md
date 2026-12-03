@@ -87,21 +87,15 @@ module "lambda_with_layers" {
 
 ## Deploying from CI
 
-Set `trigger_on_package_timestamp = false` on this module when deploying from ephemeral CI/CD runners
-that do not retain the local `builds/` directory:
+`trigger_on_package_timestamp` defaults to `false`, which suits ephemeral CI/CD runners that do not
+retain the local `builds/` directory. When the trigger is enabled, a missing zip causes an archive
+replacement on every run. Rebuilding with new checkout file timestamps changes the zip bytes and
+can cause `Provider produced inconsistent final plan` on `source_code_hash` between plan and apply.
 
-```hcl
-trigger_on_package_timestamp = false
-```
-
-By default, a missing zip triggers an archive replacement on every run. Rebuilding with new checkout
-file timestamps changes the zip bytes and can cause `Provider produced inconsistent final plan` on
-`source_code_hash` between plan and apply.
-
-Disabling the timestamp trigger avoids rebuilding unchanged source just because the local zip is missing.
+With the default setting, unchanged source does not rebuild just because the local zip is missing.
 Source changes still change the content-hash filename, rebuild the archive and deploy the updated code.
-The default remains `true` for backwards compatibility. When first changing this setting, the existing
-archive may be replaced once because its timestamp trigger changes.
+Set `trigger_on_package_timestamp = true` only if you need a missing local package to trigger a rebuild.
+Changing this setting for an existing deployment may replace the archive once as its triggers change.
 
 ## Conventions
 
@@ -202,7 +196,7 @@ archive may be replaced once because its timestamp trigger changes.
 | <a name="input_terraform_source"></a> [terraform\_source](#input\_terraform\_source) | Source location to record in the Terraform\_source tag. Defaults to the caller module path when not set. | `string` | `null` | no |
 | <a name="input_timeout"></a> [timeout](#input\_timeout) | Timeout for the Lambda function in seconds | `number` | `120` | no |
 | <a name="input_tool"></a> [tool](#input\_tool) | The tool used to deploy the resource | `string` | `"Terraform"` | no |
-| <a name="input_trigger_on_package_timestamp"></a> [trigger\_on\_package\_timestamp](#input\_trigger\_on\_package\_timestamp) | Whether to rebuild the Lambda package when the local zip's timestamp changes. Set to false for CI/CD runners, which never have the zip locally; otherwise every apply rebuilds the zip with new file mtimes and fails with 'Provider produced inconsistent final plan' on source\_code\_hash. | `bool` | `true` | no |
+| <a name="input_trigger_on_package_timestamp"></a> [trigger\_on\_package\_timestamp](#input\_trigger\_on\_package\_timestamp) | Whether to rebuild the Lambda package when the local zip's timestamp changes. Set to false for CI/CD runners, which never have the zip locally; otherwise every apply rebuilds the zip with new file mtimes and fails with 'Provider produced inconsistent final plan' on source\_code\_hash. | `bool` | `false` | no |
 | <a name="input_vpc_security_group_ids"></a> [vpc\_security\_group\_ids](#input\_vpc\_security\_group\_ids) | List of VPC security group IDs for the Lambda function | `list(string)` | `[]` | no |
 | <a name="input_vpc_subnet_ids"></a> [vpc\_subnet\_ids](#input\_vpc\_subnet\_ids) | List of VPC subnet IDs for the Lambda function | `list(string)` | `[]` | no |
 | <a name="input_workspace"></a> [workspace](#input\_workspace) | ID element. The Terraform workspace, to help ensure generated IDs are unique across workspaces | `string` | `null` | no |
