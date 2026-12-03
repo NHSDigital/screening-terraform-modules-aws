@@ -20,6 +20,8 @@ module "lambda_function" {
   vpc_subnet_ids         = var.vpc_subnet_ids
   vpc_security_group_ids = var.vpc_security_group_ids
 
+  trigger_on_package_timestamp = var.trigger_on_package_timestamp
+
   # Tags — automatically populated from context
   tags = module.this.tags
 }

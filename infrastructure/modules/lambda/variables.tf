@@ -69,3 +69,9 @@ variable "source_path" {
   type        = string
   default     = null
 }
+
+variable "trigger_on_package_timestamp" {
+  description = "Whether to rebuild the Lambda package when the local zip's timestamp changes. Set to false for CI/CD runners, which never have the zip locally; otherwise every apply rebuilds the zip with new file mtimes and fails with 'Provider produced inconsistent final plan' on source_code_hash."
+  type        = bool
+  default     = false
+}
